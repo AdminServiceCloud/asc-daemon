@@ -32,7 +32,7 @@ anyhow = "1"
 # provider selected (bollard's own rustls dep has default-features off) and
 # unreachable here (we only ever `connect_with_unix`), so it stays inert.
 # `time` is its own hard requirement for the session's OAuth code path.
-bollard = { version = "0.21", default-features = false, features = ["pipe", "buildkit_providerless", "time"] }
+bollard = { version = "0.22", default-features = false, features = ["pipe", "buildkit_providerless", "time"] }
 # Parses the RFC3339 `StartedAt` string bollard hands back from container
 # inspect into a unix timestamp for app uptime; already in the
 # dependency graph transitively through bollard itself.
@@ -95,7 +95,7 @@ x509-parser = "0.18"
 # mirrors every app's `.asc/`. `bundled` compiles SQLite itself — no system
 # libsqlite3, and the same C toolchain `cross` already provides for ring
 # builds it for every release target.
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 [build-dependencies]
 # protox РєРѕРјРїРёР»РёСЂСѓРµС‚ .proto Р±РµР· РІРЅРµС€РЅРµРіРѕ protoc вЂ” СЃР±РѕСЂРєР° РіРµСЂРјРµС‚РёС‡РЅР°

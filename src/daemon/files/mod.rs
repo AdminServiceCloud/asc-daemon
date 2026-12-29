@@ -8,6 +8,7 @@
 //! the unix socket is otherwise world-connectable and authorizes purely by
 //! peer uid, a rule this service must not inherit.
 
+mod archive;
 pub mod path;
 pub mod scope;
 pub(crate) mod walk;
@@ -17,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 use crate::daemon::apps::UserContext;
 
+pub use archive::{create_archive, extract_archive};
 pub use path::SafePath;
 pub use scope::AppScope;
 
@@ -57,6 +59,7 @@ pub enum FileError {
     Exists(PathBuf),
     PermissionDenied(PathBuf),
     InvalidPath(String),
+    InvalidArchive(String),
     NotADirectory(PathBuf),
     IsADirectory(PathBuf),
     DirectoryNotEmpty(PathBuf),
@@ -104,6 +107,7 @@ impl std::fmt::Display for FileError {
             FileError::Exists(p) => write!(f, "already exists: {}", p.display()),
             FileError::PermissionDenied(p) => write!(f, "permission denied: {}", p.display()),
             FileError::InvalidPath(msg) => write!(f, "invalid path: {msg}"),
+            FileError::InvalidArchive(msg) => write!(f, "invalid archive: {msg}"),
             FileError::NotADirectory(p) => write!(f, "not a directory: {}", p.display()),
             FileError::IsADirectory(p) => write!(f, "is a directory: {}", p.display()),
             FileError::DirectoryNotEmpty(p) => write!(f, "directory not empty: {}", p.display()),
@@ -614,57 +618,6 @@ fn delete_one(raw_path: &str, recursive: bool, scope: Option<&AppScope>) -> Resu
     } else {
         std::fs::remove_file(path).map_err(|e| FileError::io(path, e))
     }
-}
-
-pub fn create_archive(
-    raw_directory: &str,
-    names: &[String],
-    raw_archive_path: &str,
-    format: ArchiveFormat,
-    scope: Option<&AppScope>,
-) -> Result<(FileEntry, u64, u32)> {
-    if format != ArchiveFormat::TarGz {
-        return Err(FileError::InvalidPath(
-            "only the tar.gz archive format is supported".into(),
-        ));
-    }
-    let dir = SafePath::parse(raw_directory)?;
-    let dir_target = scoped(&dir, scope)?;
-    if in_pseudo_root(&dir_target) {
-        return Err(FileError::Protected(dir_target));
-    }
-    let archive = SafePath::parse(raw_archive_path)?;
-    let archive_target = scoped(&archive, scope)?;
-    if is_protected(&archive_target) {
-        return Err(FileError::Protected(archive_target));
-    }
-    // Re-validated as a `SafePath` so `.child()` gets the usual bare-name
-    // checks; `dir_target` is already the real, in-scope directory.
-    let dir_safe_target = SafePath::parse(&dir_target.display().to_string())?;
-
-    let mut file_count = 0u32;
-    {
-        let file = std::fs::File::create(&archive_target)
-            .map_err(|e| FileError::io(&archive_target, e))?;
-        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
-            file,
-            flate2::Compression::default(),
-        ));
-        for name in names {
-            let child = dir_safe_target.child(name)?;
-            file_count += walk::append_named(&mut builder, child.as_path(), name)?;
-        }
-        builder
-            .into_inner()
-            .map_err(|e| FileError::io(&archive_target, e))?
-            .finish()
-            .map_err(|e| FileError::io(&archive_target, e))?;
-    }
-    let bytes = std::fs::metadata(&archive_target)
-        .map(|m| m.len())
-        .unwrap_or(0);
-    let entry = describe(&archive_target)?;
-    Ok((entry, bytes, file_count))
 }
 
 // ── ownership and permissions ──

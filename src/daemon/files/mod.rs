@@ -186,8 +186,6 @@ pub struct Listing {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchiveFormat {
     TarGz,
-    /// Reserved: rejected with [`FileError::InvalidPath`] until a zip
-    /// encoder is worth the added dependency (see docs/files.md).
     Zip,
 }
 

@@ -1995,8 +1995,7 @@ message DeleteFailure {
 enum ArchiveFormat {
   ARCHIVE_FORMAT_UNSPECIFIED = 0;
   ARCHIVE_FORMAT_TAR_GZ = 1;
-  // Reserved: answers UNIMPLEMENTED until a zip encoder is worth the
-  // dependency (see docs/files.md).
+  // ZIP with Deflate compression.
   ARCHIVE_FORMAT_ZIP = 2;
 }
 
@@ -4024,7 +4023,7 @@ message GetWireguardPeerConfigResponse {
 }
 
 message ExtractArchiveRequest {
-  // Absolute path to a gzip-compressed tar archive.
+  // Absolute path to a gzip-compressed tar or ZIP archive, detected by content.
   string archive_path = 1;
   // Absolute path to a new directory. Its parent must exist.
   string destination_directory = 2;

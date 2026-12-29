@@ -1,9 +1,9 @@
-//! Staged tar.gz creation and extraction for both file-manager transports.
+//! Staged tar.gz and ZIP creation and extraction for both file-manager transports.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -11,6 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use flate2::{Compression, bufread::GzDecoder, write::GzEncoder};
 use rustix::fs::{self as unix, AtFlags, FileType, Mode, OFlags, RenameFlags};
 use tar::{Archive, Builder, Header};
+use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 use super::{
     AppScope, ArchiveFormat, FileEntry, FileError, Result, SafePath, describe, in_pseudo_root,
@@ -114,11 +115,6 @@ pub fn create_archive(
     format: ArchiveFormat,
     scope: Option<&AppScope>,
 ) -> Result<(FileEntry, u64, u32)> {
-    if format != ArchiveFormat::TarGz {
-        return Err(FileError::InvalidPath(
-            "only the tar.gz archive format is supported".into(),
-        ));
-    }
     let dir = request_path(raw_directory)?;
     let real = scoped(&dir, scope)?;
     if in_pseudo_root(&real) || in_pseudo_root(dir.as_path()) {
@@ -153,15 +149,20 @@ pub fn create_archive(
             .mode(0o600)
             .open(output)
             .map_err(|e| FileError::io(target.as_path(), e))?;
-        let mut builder = Builder::new(GzEncoder::new(file, Compression::default()));
+        let mut builder = match format {
+            ArchiveFormat::TarGz => ArchiveWriter::Tar(Box::new(Builder::new(GzEncoder::new(
+                file,
+                Compression::default(),
+            )))),
+            ArchiveFormat::Zip => ArchiveWriter::Zip(Box::new(ZipWriter::new(file))),
+        };
         let mut count = 0;
         for name in names {
             count += append_named(&mut builder, &source, Path::new(name), 1)
                 .map_err(|e| FileError::io(&dir.as_path().join(name), e))?;
         }
         let bytes = builder
-            .into_inner()
-            .and_then(GzEncoder::finish)
+            .finish()
             .and_then(|f| f.metadata())
             .map_err(|e| FileError::io(target.as_path(), e))?
             .len();
@@ -169,10 +170,57 @@ pub fn create_archive(
     })
 }
 
+enum ArchiveWriter {
+    Tar(Box<Builder<GzEncoder<File>>>),
+    Zip(Box<ZipWriter<File>>),
+}
+
+impl ArchiveWriter {
+    fn append(
+        &mut self,
+        relative: &Path,
+        meta: &fs::Metadata,
+        content: &mut impl Read,
+    ) -> io::Result<()> {
+        match self {
+            Self::Tar(builder) => {
+                let mut header = Header::new_gnu();
+                header.set_metadata(meta);
+                builder.append_data(&mut header, relative, content)?;
+            }
+            Self::Zip(writer) => {
+                let name = relative.to_str().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "ZIP requires UTF-8 filenames")
+                })?;
+                let options = SimpleFileOptions::default();
+                if meta.is_dir() {
+                    writer.add_directory(name, options)?;
+                } else {
+                    writer.start_file(
+                        name,
+                        options
+                            .compression_method(CompressionMethod::Deflated)
+                            .large_file(meta.len() >= zip::ZIP64_BYTES_THR),
+                    )?;
+                    io::copy(content, writer)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> io::Result<File> {
+        match self {
+            Self::Tar(builder) => builder.into_inner()?.finish(),
+            Self::Zip(writer) => Ok(writer.finish()?),
+        }
+    }
+}
+
 /// Append only regular files and directories. Skip symlinks, FIFOs, sockets
-/// and devices without opening them. Never let a growing file desync the tar.
+/// and devices without opening them. Limit reads to the size seen at open.
 fn append_named(
-    builder: &mut Builder<impl Write>,
+    builder: &mut ArchiveWriter,
     parent: &File,
     relative: &Path,
     depth: usize,
@@ -191,11 +239,9 @@ fn append_named(
     }
     let file = open_child(parent, name, kind == FileType::Directory)?;
     let meta = file.metadata()?;
-    let mut header = Header::new_gnu();
-    header.set_metadata(&meta);
     if meta.is_file() {
         let mut content = file.take(meta.len());
-        builder.append_data(&mut header, relative, &mut content)?;
+        builder.append(relative, &meta, &mut content)?;
         if content.limit() != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -204,7 +250,7 @@ fn append_named(
         }
         return Ok(1);
     }
-    builder.append_data(&mut header, relative, io::empty())?;
+    builder.append(relative, &meta, &mut io::empty())?;
     let mut count = 0;
     for entry in unix::Dir::read_from(&file)? {
         let entry = entry?;
@@ -232,7 +278,12 @@ pub fn extract_archive(
             .mode(0o700)
             .create(output)
             .map_err(|e| FileError::io(target.as_path(), e))?;
-        unpack(file, output)
+        let mut reader = BufReader::new(file);
+        match reader.fill_buf().map_err(|e| FileError::io(path, e))? {
+            [0x1f, 0x8b, ..] => unpack_tar(reader, output),
+            [b'P', b'K', 3, 4, ..] | [b'P', b'K', 5, 6, ..] => unpack_zip(reader, output),
+            _ => Err(invalid("expected a gzip-compressed tar or ZIP archive")),
+        }
     })
 }
 
@@ -292,14 +343,92 @@ fn extension_path(entry: &mut tar::Entry<'_, impl Read>) -> Result<Option<PathBu
     Ok(path)
 }
 
-fn unpack(input: File, output: &Path) -> Result<(u64, u32)> {
-    let gzip = GzDecoder::new(BufReader::new(input));
+struct Extraction<'a> {
+    root: &'a Path,
+    bytes: u64,
+    files: u32,
+    directories: HashSet<PathBuf>,
+}
+
+impl<'a> Extraction<'a> {
+    fn new(root: &'a Path) -> Self {
+        Self {
+            root,
+            bytes: 0,
+            files: 0,
+            directories: HashSet::new(),
+        }
+    }
+
+    fn write(
+        &mut self,
+        relative: &Path,
+        directory: bool,
+        size: u64,
+        mut entry: impl Read,
+    ) -> Result<()> {
+        if !directory && relative.as_os_str().is_empty() {
+            return Err(invalid("empty archive file name"));
+        }
+        let output = self.root;
+        let target = output.join(relative);
+        let dir = if directory {
+            target.as_path()
+        } else {
+            target.parent().unwrap()
+        };
+        // Account for implicit directories as well: a single entry may create
+        // a whole chain of otherwise uncounted ancestors.
+        for parent in dir.ancestors().take_while(|p| *p != output) {
+            if !self.directories.insert(parent.to_path_buf()) {
+                break;
+            }
+            if self.directories.len() + self.files as usize > MAX_ENTRIES {
+                return Err(invalid("too many extracted paths"));
+            }
+        }
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| FileError::io(dir, e))?;
+        if directory {
+            if size != 0 || entry.read(&mut [0]).map_err(invalid)? != 0 {
+                return Err(invalid("unexpected directory contents"));
+            }
+            return Ok(());
+        }
+
+        if size > MAX_BYTES - self.bytes
+            || self.directories.len() + self.files as usize >= MAX_ENTRIES
+        {
+            return Err(invalid(
+                "invalid file path or archive extraction limit exceeded",
+            ));
+        }
+        // Never restore owner, group, permissions, xattrs or timestamps.
+        let mut file = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&target)
+            .map_err(|e| FileError::io(&target, e))?;
+        if io::copy(&mut entry.take(size + 1), &mut file).map_err(invalid)? != size {
+            return Err(invalid("file size mismatch"));
+        }
+        self.bytes += size;
+        self.files += 1;
+
+        Ok(())
+    }
+}
+
+fn unpack_tar(input: impl BufRead, output: &Path) -> Result<(u64, u32)> {
+    let gzip = GzDecoder::new(input);
     let mut tar = Archive::new(gzip.take(MAX_STREAM));
-    let mut bytes = 0;
-    let mut files = 0;
+    let mut extraction = Extraction::new(output);
     let mut next_path = None;
     let mut pending = false;
-    let mut directories = HashSet::new();
     for (index, entry) in tar.entries().map_err(invalid)?.raw(true).enumerate() {
         if index >= MAX_ENTRIES {
             return Err(invalid("too many archive entries"));
@@ -322,51 +451,7 @@ fn unpack(input: File, output: &Path) -> Result<(u64, u32)> {
             Some(path) => path,
             None => member_path(&entry.path().map_err(invalid)?)?,
         };
-        let target = output.join(&relative);
-        let dir = if kind.is_dir() {
-            target.as_path()
-        } else {
-            target.parent().unwrap()
-        };
-        // Account for implicit directories as well: a single entry may create
-        // a whole chain of otherwise uncounted ancestors.
-        for parent in dir.ancestors().take_while(|p| *p != output) {
-            if !directories.insert(parent.to_path_buf()) {
-                break;
-            }
-            if directories.len() + files as usize > MAX_ENTRIES {
-                return Err(invalid("too many extracted paths"));
-            }
-        }
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .map_err(|e| FileError::io(dir, e))?;
-        if kind.is_dir() {
-            continue;
-        }
-        let size = entry.size();
-        if relative.as_os_str().is_empty()
-            || size > MAX_BYTES - bytes
-            || directories.len() + files as usize >= MAX_ENTRIES
-        {
-            return Err(invalid(
-                "invalid file path or archive extraction limit exceeded",
-            ));
-        }
-        // Never restore owner, group, permissions, xattrs or timestamps.
-        let mut file = File::options()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&target)
-            .map_err(|e| FileError::io(&target, e))?;
-        if io::copy(&mut entry, &mut file).map_err(invalid)? != size {
-            return Err(invalid("truncated file"));
-        }
-        bytes += size;
-        files += 1;
+        extraction.write(&relative, kind.is_dir(), entry.size(), entry)?;
     }
     if pending {
         return Err(invalid("extension without an archive member"));
@@ -398,12 +483,112 @@ fn unpack(input: File, output: &Path) -> Result<(u64, u32)> {
     {
         return Err(invalid("oversized stream or trailing compressed data"));
     }
-    Ok((bytes, files))
+    Ok((extraction.bytes, extraction.files))
+}
+
+// ZipArchive indexes the entire central directory in memory. Inspect the
+// classic end record and, when present, its ZIP64 counterpart before parsing.
+fn check_zip_directory(reader: &mut BufReader<File>) -> Result<()> {
+    const END_SIZE: usize = 22;
+    const MAX_DIRECTORY: u64 = 32 * 1024 * 1024;
+    let length = reader.get_ref().metadata().map_err(invalid)?.len();
+    let start = length.saturating_sub(END_SIZE as u64 + u64::from(u16::MAX));
+    reader.seek(SeekFrom::Start(start)).map_err(invalid)?;
+    let mut tail = Vec::new();
+    reader
+        .take(length - start)
+        .read_to_end(&mut tail)
+        .map_err(invalid)?;
+    let end = tail
+        .windows(END_SIZE)
+        .rposition(|w| w.starts_with(b"PK\x05\x06"))
+        .ok_or_else(|| invalid("missing ZIP directory"))?;
+    let footer = &tail[end..];
+    let u16_field = |pos| u16::from_le_bytes([footer[pos], footer[pos + 1]]);
+    if footer.len() != END_SIZE + usize::from(u16_field(20)) {
+        return Err(invalid("invalid ZIP comment length"));
+    }
+    let footer_start = start + end as u64;
+    let mut count = u64::from(u16_field(10));
+    let mut size = u64::from(u32::from_le_bytes(footer[12..16].try_into().unwrap()));
+    let mut directory_start = u64::from(u32::from_le_bytes(footer[16..20].try_into().unwrap()));
+    let mut directory_end = footer_start;
+    if footer_start >= 20 {
+        let mut locator = [0; 20];
+        reader
+            .seek(SeekFrom::Start(footer_start - 20))
+            .map_err(invalid)?;
+        reader.read_exact(&mut locator).map_err(invalid)?;
+        if locator.starts_with(b"PK\x06\x07") {
+            directory_end = u64::from_le_bytes(locator[8..16].try_into().unwrap());
+            if directory_end.checked_add(56) != Some(footer_start - 20) {
+                return Err(invalid("invalid or extended ZIP64 footer"));
+            }
+            let mut record = [0; 56];
+            reader
+                .seek(SeekFrom::Start(directory_end))
+                .map_err(invalid)?;
+            reader.read_exact(&mut record).map_err(invalid)?;
+            if !record.starts_with(b"PK\x06\x06") {
+                return Err(invalid("missing ZIP64 footer"));
+            }
+            count = u64::from_le_bytes(record[32..40].try_into().unwrap());
+            size = u64::from_le_bytes(record[40..48].try_into().unwrap());
+            directory_start = u64::from_le_bytes(record[48..56].try_into().unwrap());
+        }
+    }
+    if count > MAX_ENTRIES as u64
+        || size > MAX_DIRECTORY
+        || directory_start.checked_add(size) != Some(directory_end)
+    {
+        return Err(invalid("ZIP directory exceeds extraction limits"));
+    }
+    reader.rewind().map_err(invalid)?;
+    Ok(())
+}
+
+fn unpack_zip(mut reader: BufReader<File>, output: &Path) -> Result<(u64, u32)> {
+    check_zip_directory(&mut reader)?;
+    let mut archive = ZipArchive::new(reader).map_err(invalid)?;
+    if archive.len() > MAX_ENTRIES
+        || archive.has_duplicate_names()
+        || archive.has_overlapping_entries().map_err(invalid)?
+    {
+        return Err(invalid("too many, duplicate or overlapping ZIP entries"));
+    }
+    let mut extraction = Extraction::new(output);
+    let mut names = HashSet::new();
+    for index in 0..archive.len() {
+        let entry = archive.by_index(index).map_err(invalid)?;
+        let directory = entry.is_dir();
+        let kind = entry.unix_mode().unwrap_or_default() & 0o170000;
+        let expected = if directory { 0o040000 } else { 0o100000 };
+        if entry.encrypted()
+            || entry.is_symlink()
+            || (kind != 0 && kind != expected)
+            || !matches!(
+                entry.compression(),
+                CompressionMethod::Stored | CompressionMethod::Deflated
+            )
+        {
+            return Err(invalid(
+                "unsupported ZIP member type, encryption or compression",
+            ));
+        }
+        let name = entry.name().map_err(invalid)?;
+        let relative = member_path(Path::new(name.as_ref()))?;
+        if !names.insert(relative.clone()) {
+            return Err(invalid("duplicate ZIP member"));
+        }
+        extraction.write(&relative, directory, entry.size(), entry)?;
+    }
+    Ok((extraction.bytes, extraction.files))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::os::unix::fs::symlink;
     use tar::EntryType;
 
@@ -431,41 +616,121 @@ mod tests {
     fn round_trip_skips_links_and_sockets_and_preserves_empty_directories() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
-        let source = dir.join("tree");
-        let archive = dir.join("out.tgz");
-        let destination = dir.join("restored");
+        let tree = "папка";
+        let source = dir.join(tree);
         fs::create_dir_all(source.join("empty")).unwrap();
         let long = "x".repeat(150);
         fs::write(source.join(&long), b"payload").unwrap();
         symlink("/etc/passwd", source.join("link")).unwrap();
         let _socket = std::os::unix::net::UnixListener::bind(source.join("socket")).unwrap();
-        let (entry, bytes, files) = create_archive(
-            path(dir),
-            &["tree".into()],
-            path(&archive),
-            ArchiveFormat::TarGz,
-            None,
-        )
-        .unwrap();
-        assert_eq!(files, 1);
-        assert_eq!(entry.mode, 0o600);
-        assert_eq!(bytes, fs::metadata(&archive).unwrap().len());
-        let (entry, bytes, files) =
-            extract_archive(path(&archive), path(&destination), None).unwrap();
-        assert_eq!((bytes, files), (7, 1));
-        assert_eq!(entry.name, "restored");
-        assert_eq!(entry.mode, 0o700);
-        assert!(destination.join("tree/empty").is_dir());
+        for (format, name) in [
+            (ArchiveFormat::TarGz, "out.tgz"),
+            (ArchiveFormat::Zip, "out.zip"),
+        ] {
+            let archive = dir.join(name);
+            let destination = dir.join(format!("{name}.restored"));
+            let (entry, bytes, files) =
+                create_archive(path(dir), &[tree.into()], path(&archive), format, None).unwrap();
+            assert_eq!(files, 1);
+            assert_eq!(entry.mode, 0o600);
+            assert_eq!(bytes, fs::metadata(&archive).unwrap().len());
+            let (entry, bytes, files) =
+                extract_archive(path(&archive), path(&destination), None).unwrap();
+            assert_eq!((bytes, files), (7, 1));
+            assert_eq!(entry.name, format!("{name}.restored"));
+            assert_eq!(entry.mode, 0o700);
+            assert!(destination.join(tree).join("empty").is_dir());
+            assert_eq!(
+                fs::read(destination.join(tree).join(&long)).unwrap(),
+                b"payload"
+            );
+            assert_eq!(fs::read_dir(destination.join(tree)).unwrap().count(), 2);
+            assert!(matches!(
+                extract_archive(path(&archive), path(&destination), None),
+                Err(FileError::Exists(_))
+            ));
+            assert!(archive.exists());
+        }
+    }
+
+    #[test]
+    fn zip_accepts_python_deflate_with_a_utf8_name_and_an_implicit_directory() {
+        // Python zipfile.ZipFile.writestr("folder/проверка.txt", b"from python").
+        let data =
+            b"\x50\x4b\x03\x04\x14\x00\x00\x08\x08\x00\x5c\x40\x9d\x5d\xaa\x63\xc5\x33\x0d\x00\
+            \x00\x00\x0b\x00\x00\x00\x1b\x00\x00\x00\x66\x6f\x6c\x64\x65\x72\x2f\xd0\xbf\xd1\
+            \x80\xd0\xbe\xd0\xb2\xd0\xb5\xd1\x80\xd0\xba\xd0\xb0\x2e\x74\x78\x74\x4b\x2b\xca\
+            \xcf\x55\x28\xa8\x2c\xc9\xc8\xcf\x03\x00\x50\x4b\x01\x02\x14\x03\x14\x00\x00\x08\
+            \x08\x00\x5c\x40\x9d\x5d\xaa\x63\xc5\x33\x0d\x00\x00\x00\x0b\x00\x00\x00\x1b\x00\
+            \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x80\x01\x00\x00\x00\x00\x66\x6f\x6c\x64\
+            \x65\x72\x2f\xd0\xbf\xd1\x80\xd0\xbe\xd0\xb2\xd0\xb5\xd1\x80\xd0\xba\xd0\xb0\x2e\
+            \x74\x78\x74\x50\x4b\x05\x06\x00\x00\x00\x00\x01\x00\x01\x00\x49\x00\x00\x00\x46\
+            \x00\x00\x00\x00\x00";
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("sample.zip");
+        let target = temp.path().join("output");
+        fs::write(&archive, data).unwrap();
+        let (_, bytes, files) = extract_archive(path(&archive), path(&target), None).unwrap();
+        assert_eq!((bytes, files), (11, 1));
         assert_eq!(
-            fs::read(destination.join("tree").join(long)).unwrap(),
-            b"payload"
+            fs::read(target.join("folder/проверка.txt")).unwrap(),
+            b"from python"
         );
-        assert_eq!(fs::read_dir(destination.join("tree")).unwrap().count(), 2);
-        assert!(matches!(
-            extract_archive(path(&archive), path(&destination), None),
-            Err(FileError::Exists(_))
-        ));
-        assert!(archive.exists());
+    }
+
+    fn zip_fixture() -> Vec<u8> {
+        let mut writer = ZipWriter::new(io::Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for name in ["aa", "bb"] {
+            writer.start_file(name, options).unwrap();
+            writer.write_all(b"stored data").unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn zip_detects_stored_content_and_rejects_bad_metadata_and_checksums() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("input.tar.gz");
+        let target = temp.path().join("extracted");
+        let unpack = || extract_archive(path(&archive), path(&target), None);
+        let data = zip_fixture();
+        let end = data.len() - 22;
+        let header = data.windows(4).rposition(|w| w == b"PK\x01\x02").unwrap();
+
+        // Both local and central headers include the name.
+        for name in [b"..", b"/x", b"aa"] {
+            let mut bad = data.clone();
+            for chunk in bad
+                .windows(2)
+                .enumerate()
+                .filter_map(|(i, w)| (w == b"bb").then_some(i))
+                .collect::<Vec<_>>()
+            {
+                bad[chunk..chunk + 2].copy_from_slice(name);
+            }
+            fs::write(&archive, bad).unwrap();
+            assert!(unpack().is_err());
+            assert!(!target.exists());
+        }
+
+        for offset in [header + 8, header + 16, header + 24, end + 12, end + 16] {
+            let mut bad = data.clone();
+            bad[offset] ^= 1;
+            fs::write(&archive, bad).unwrap();
+            assert!(unpack().is_err());
+            assert!(!target.exists());
+        }
+        let mut link = ZipWriter::new(io::Cursor::new(Vec::new()));
+        link.add_symlink("link", "../outside", SimpleFileOptions::default())
+            .unwrap();
+        fs::write(&archive, link.finish().unwrap().into_inner()).unwrap();
+        assert!(unpack().is_err());
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+        fs::write(&archive, &data).unwrap();
+        let (_, bytes, files) = unpack().unwrap();
+        assert_eq!((bytes, files), (22, 2));
+        assert_eq!(fs::read(target.join("bb")).unwrap(), b"stored data");
     }
 
     #[test]

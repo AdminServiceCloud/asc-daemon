@@ -60,7 +60,7 @@ Creation produces a new `tar.gz` or `zip` file, preserves empty directories and 
 
 Extraction accepts gzip-compressed tar archives (`.tar.gz` or `.tgz`) and unencrypted ZIP archives with stored or deflated files. Both the archive and the new destination directory must be within the caller's scope. Only regular files and directories with relative paths are accepted. Parent traversal, links and special files are rejected. The response includes the destination entry, uncompressed bytes and file count. The original archive is preserved.
 
-One extraction can contain up to 100,000 entries at a maximum depth of 128 components, with up to 10 GiB of file contents. The expanded tar stream has an additional 256 MiB allowance for headers and padding.
+One extraction can contain up to 100,000 entries at a maximum depth of 128 components, with up to 10 GiB of file contents. The expanded tar stream has an additional 256 MiB allowance for headers and padding. The ZIP central directory is limited to 32 MiB. The daemon rejects ZIP64 archives with an extensible data sector and any ZIP archive with duplicate paths or overlapping entries.
 
 ### Limits
 

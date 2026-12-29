@@ -56,11 +56,11 @@ An upload is written to a temporary file next to the target (`.asc-upload-<rando
 
 ### Archiving
 
-Creation produces a new `tar.gz` file, preserves empty directories and skips symlinks. Existing files are never replaced. ZIP is reserved in the protocol.
+Creation produces a new `tar.gz` or `zip` file, preserves empty directories and skips symlinks. Existing files are never replaced.
 
-Extraction accepts gzip-compressed tar archives (`.tar.gz` or `.tgz`). Both the archive and the new destination directory must be within the caller's scope. Only regular files and directories with relative paths are accepted. Parent traversal, links and special files are rejected. The response includes the destination entry, uncompressed bytes and file count. The original archive is preserved.
+Extraction accepts gzip-compressed tar archives (`.tar.gz` or `.tgz`) and unencrypted ZIP archives with stored or deflated files. Both the archive and the new destination directory must be within the caller's scope. Only regular files and directories with relative paths are accepted. Parent traversal, links and special files are rejected. The response includes the destination entry, uncompressed bytes and file count. The original archive is preserved.
 
-One extraction can contain up to 100,000 entries at a maximum depth of 128 components, with up to 10 GiB of file contents. The expanded tar stream has an additional 256 MiB allowance for headers and padding.
+One extraction can contain up to 100,000 entries at a maximum depth of 128 components, with up to 10 GiB of file contents. The expanded tar stream has an additional 256 MiB allowance for headers and padding. The ZIP central directory is limited to 32 MiB. The daemon rejects ZIP64 archives with an extensible data sector and any ZIP archive with duplicate paths or overlapping entries.
 
 ### Limits
 
@@ -83,7 +83,7 @@ Directory listing is capped at **10,000 entries**; past the cap, the response ca
 | `POST /v1/files/link {"path","target","kind":"symbolic"\|"hard","app_id"?}` | `FileService.CreateLink` | Create a symbolic or hard link |
 | `POST /v1/files/copy {"source","destination","overwrite","app_id"?}` | `FileService.CopyPath` | Copy |
 | `POST /v1/files/delete {"paths":[...],"recursive","app_id"?}` | `FileService.DeletePaths` | Delete; best-effort — one failure does not abort the rest |
-| `POST /v1/files/archive {"directory","names","archive_path","format","app_id"?}` | `FileService.CreateArchive` | Archive into `tar.gz` |
+| `POST /v1/files/archive {"directory","names","archive_path","format","app_id"?}` | `FileService.CreateArchive` | Create a `tar.gz` (default) or `zip` archive |
 | `POST /v1/files/extract {"archive_path","destination_directory","app_id"?}` | `FileService.ExtractArchive` | Extract into a new directory |
 | `GET /v1/files/content?path=&offset=&app_id=` | `FileService.ReadFile` (stream) | Download, resumable via `offset` |
 | `PUT /v1/files/content?path=&name=&overwrite=&app_id=` | `FileService.WriteFile` (stream) | Upload |
@@ -94,6 +94,6 @@ Directory listing is capped at **10,000 entries**; past the cap, the response ca
 
 ## 🔗 Related
 
-- DMN-167 — large directory listings and archive creation and extraction.
+- DMN-167, DMN-168 — large directory listings and archive creation and extraction.
 
 - [📁 sftp](sftp.md) — a neighboring but separate feature: an operator's own SFTP client, chrooted per application.

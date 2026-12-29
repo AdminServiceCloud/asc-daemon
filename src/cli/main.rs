@@ -6069,256 +6069,6 @@ fn config_cmd(action: ConfigAction, mut config: Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{
-        AppAction, Cli, Command, InstallMethodArg, Lang, MethodPlan, docs_url, i18n, method_choice,
-        method_label, plan_install_method, port_label, resource_shortages,
-    };
-    use asc_daemon::daemon::docker::{PortProtocol, PublishedPort};
-    use asc_daemon::daemon::monitor::system::{
-        CpuMetrics, DiskMetrics, MemoryMetrics, SystemMetrics,
-    };
-    use asc_daemon::daemon::pkg;
-    use clap::Parser;
-
-    fn detected(kind: pkg::InstallMethod, file: &str) -> pkg::DetectedMethod {
-        pkg::DetectedMethod {
-            kind,
-            files: vec![file.to_string()],
-            items: Vec::new(),
-        }
-    }
-
-    fn kinds(plan: &MethodPlan) -> Vec<pkg::InstallMethod> {
-        match plan {
-            MethodPlan::Keep => Vec::new(),
-            MethodPlan::Auto(method) => vec![method.kind],
-            MethodPlan::Ask(methods) => methods.iter().map(|m| m.kind).collect(),
-        }
-    }
-
-    #[test]
-    fn install_method_plan_keeps_a_lone_manifest_and_nothing_found() {
-        use pkg::InstallMethod::*;
-        assert!(matches!(plan_install_method(Vec::new()), MethodPlan::Keep));
-        let plan = plan_install_method(vec![detected(AscManifest, "asc.yaml")]);
-        assert!(matches!(plan, MethodPlan::Keep));
-        let plan = plan_install_method(vec![detected(AscStack, "asc.stack.yaml")]);
-        assert!(matches!(plan, MethodPlan::Keep));
-    }
-
-    #[test]
-    fn install_method_plan_takes_a_single_foreign_method() {
-        use pkg::InstallMethod::*;
-        let plan = plan_install_method(vec![detected(DockerCompose, "compose.yml")]);
-        assert!(matches!(plan, MethodPlan::Auto(_)));
-        assert_eq!(kinds(&plan), [DockerCompose]);
-    }
-
-    #[test]
-    fn install_method_plan_asks_with_the_own_manifest_first() {
-        use pkg::InstallMethod::*;
-        // Detection order, as `pkg::detect` reports it: stack, manifest,
-        // compose, Dockerfile — the stack collapses into the asc.yaml the
-        // install would actually read.
-        let plan = plan_install_method(vec![
-            detected(AscStack, "asc.stack.yaml"),
-            detected(AscManifest, "asc.yaml"),
-            detected(DockerCompose, "compose.yml"),
-            detected(Dockerfile, "Dockerfile"),
-        ]);
-        assert!(matches!(plan, MethodPlan::Ask(_)));
-        assert_eq!(kinds(&plan), [AscManifest, DockerCompose, Dockerfile]);
-
-        let plan = plan_install_method(vec![
-            detected(DockerCompose, "compose.yml"),
-            detected(Dockerfile, "Dockerfile"),
-        ]);
-        assert_eq!(kinds(&plan), [DockerCompose, Dockerfile]);
-    }
-
-    #[test]
-    fn install_method_rows_and_choices() {
-        use pkg::InstallMethod::*;
-        i18n::set_lang(Lang::En);
-        let mut compose = detected(DockerCompose, "deploy/compose.yml");
-        compose.items = vec!["web".into(), "db".into()];
-        assert_eq!(
-            method_label(&compose),
-            "docker compose — deploy/compose.yml (web, db)"
-        );
-        assert_eq!(
-            method_label(&detected(Dockerfile, "docker/Dockerfile")),
-            "Dockerfile — docker/Dockerfile"
-        );
-        assert_eq!(
-            method_label(&detected(AscManifest, "asc.yaml")),
-            "its own asc.yaml"
-        );
-        assert_eq!(method_choice(&detected(AscManifest, "asc.yaml")), None);
-        assert_eq!(method_choice(&detected(AscStack, "asc.stack.yaml")), None);
-        assert_eq!(method_choice(&compose), Some(DockerCompose));
-    }
-
-    #[test]
-    fn install_method_accepts_docker_compose() {
-        let parsed = Cli::try_parse_from([
-            "asc",
-            "install",
-            "git@github.com:owner/repo.git",
-            "--method",
-            "docker-compose",
-            "--name",
-            "x",
-        ])
-        .expect("`--method docker-compose` parses");
-        let Some(Command::Install { method, name, .. }) = parsed.command else {
-            panic!("expected `asc install`");
-        };
-        assert_eq!(method, Some(InstallMethodArg::DockerCompose));
-        assert_eq!(name.as_deref(), Some("x"));
-        assert_eq!(
-            pkg::InstallMethod::from(InstallMethodArg::DockerCompose),
-            pkg::InstallMethod::DockerCompose
-        );
-
-        // `asc app install` carries the same flag.
-        let parsed = Cli::try_parse_from([
-            "asc",
-            "app",
-            "install",
-            "https://github.com/owner/repo",
-            "--method",
-            "docker-compose",
-        ])
-        .expect("`asc app install --method docker-compose` parses");
-        let Some(Command::App {
-            action: AppAction::Install { method, .. },
-        }) = parsed.command
-        else {
-            panic!("expected `asc app install`");
-        };
-        assert_eq!(method, Some(InstallMethodArg::DockerCompose));
-
-        assert_eq!(
-            pkg::InstallMethod::from(InstallMethodArg::Dockerfile),
-            pkg::InstallMethod::Dockerfile
-        );
-        assert!(
-            Cli::try_parse_from(["asc", "install", "git@h:o/r", "--method", "helm"]).is_err(),
-            "detected-only kinds are not accepted"
-        );
-    }
-
-    #[test]
-    fn port_label_renders_transport_docker_style() {
-        let direct = |protocol| port_label(PublishedPort::direct(27015, protocol));
-        assert_eq!(direct(PortProtocol::Tcp), "27015/tcp");
-        assert_eq!(direct(PortProtocol::Udp), "27015/udp");
-        // `both` shares the same port across transports.
-        assert_eq!(direct(PortProtocol::Both), "27015/tcp+udp");
-    }
-
-    #[test]
-    fn help_urls_use_the_canonical_docs_domain_for_both_languages() {
-        i18n::set_lang(Lang::En);
-        assert_eq!(
-            docs_url(&["asc".into(), "install".into()]),
-            "https://docs.adminservice.cloud/commands/install"
-        );
-
-        i18n::set_lang(Lang::Ru);
-        assert_eq!(
-            docs_url(&[
-                "asc".into(),
-                "backup".into(),
-                "storage".into(),
-                "add".into()
-            ]),
-            "https://docs.adminservice.cloud/ru/commands/backup#storage-add"
-        );
-    }
-
-    #[test]
-    fn port_label_shows_the_mapping_only_when_the_sides_differ() {
-        let remapped = PublishedPort {
-            host: 8080,
-            container: 3000,
-            protocol: PortProtocol::Tcp,
-        };
-        assert_eq!(port_label(remapped), "8080->3000/tcp");
-        // Same number on both sides stays a bare port — the overwhelming
-        // majority of packages, and `8080->8080/tcp` reads as noise.
-        assert_eq!(
-            port_label(PublishedPort {
-                host: 8080,
-                container: 8080,
-                protocol: PortProtocol::Tcp,
-            }),
-            "8080/tcp"
-        );
-    }
-
-    #[test]
-    fn shortages_cover_ram_cpu_and_the_apps_filesystem() {
-        let req: asc_daemon::daemon::pkg::manifest::Requirements =
-            serde_yaml::from_str("{ ram: 4G, disk: 80G, cpu: 4 }").unwrap();
-        let metrics = SystemMetrics {
-            timestamp: 0,
-            cpu: CpuMetrics {
-                usage_percent: None,
-                cores: 2,
-                load1: 0.0,
-                load5: 0.0,
-                load15: 0.0,
-            },
-            memory: MemoryMetrics {
-                total: 8 << 30,
-                used: 7 << 30,
-                available: 1 << 30,
-                swap_total: 0,
-                swap_used: 0,
-            },
-            disks: vec![
-                DiskMetrics {
-                    mount: "/".into(),
-                    filesystem: "ext4".into(),
-                    total: 100 << 30,
-                    used: 50 << 30,
-                    available: 50 << 30,
-                },
-                DiskMetrics {
-                    mount: "/asc".into(),
-                    filesystem: "ext4".into(),
-                    total: 200 << 30,
-                    used: 100 << 30,
-                    available: 100 << 30,
-                },
-            ],
-            network: vec![],
-            disk_io: vec![],
-            gpus: vec![],
-            temperatures: vec![],
-            fans: vec![],
-            uptime_secs: 0,
-        };
-        // RAM 4G > 1G free and CPU 4 > 2 cores are short; the disk check
-        // uses the longest matching mount (/asc, 100G free) — enough for 80G.
-        let short = resource_shortages(&req, &metrics, std::path::Path::new("/asc/apps/cs2"));
-        assert_eq!(short.len(), 2, "got: {short:?}");
-        assert!(short[0].starts_with("RAM"), "got: {short:?}");
-        assert!(short[1].starts_with("CPU"), "got: {short:?}");
-
-        // The same app on the root filesystem (50G free) is short on disk.
-        let short = resource_shortages(&req, &metrics, std::path::Path::new("/opt/apps/cs2"));
-        assert!(
-            short.iter().any(|s| s.starts_with("disk")),
-            "got: {short:?}"
-        );
-    }
-}
-
 // ── asc web ──────────────────────────────────────────────
 
 #[derive(Subcommand)]
@@ -6783,4 +6533,254 @@ fn web_site_cmd(action: WebSiteAction, backend: &WebBackend) -> anyhow::Result<(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AppAction, Cli, Command, InstallMethodArg, Lang, MethodPlan, docs_url, i18n, method_choice,
+        method_label, plan_install_method, port_label, resource_shortages,
+    };
+    use asc_daemon::daemon::docker::{PortProtocol, PublishedPort};
+    use asc_daemon::daemon::monitor::system::{
+        CpuMetrics, DiskMetrics, MemoryMetrics, SystemMetrics,
+    };
+    use asc_daemon::daemon::pkg;
+    use clap::Parser;
+
+    fn detected(kind: pkg::InstallMethod, file: &str) -> pkg::DetectedMethod {
+        pkg::DetectedMethod {
+            kind,
+            files: vec![file.to_string()],
+            items: Vec::new(),
+        }
+    }
+
+    fn kinds(plan: &MethodPlan) -> Vec<pkg::InstallMethod> {
+        match plan {
+            MethodPlan::Keep => Vec::new(),
+            MethodPlan::Auto(method) => vec![method.kind],
+            MethodPlan::Ask(methods) => methods.iter().map(|m| m.kind).collect(),
+        }
+    }
+
+    #[test]
+    fn install_method_plan_keeps_a_lone_manifest_and_nothing_found() {
+        use pkg::InstallMethod::*;
+        assert!(matches!(plan_install_method(Vec::new()), MethodPlan::Keep));
+        let plan = plan_install_method(vec![detected(AscManifest, "asc.yaml")]);
+        assert!(matches!(plan, MethodPlan::Keep));
+        let plan = plan_install_method(vec![detected(AscStack, "asc.stack.yaml")]);
+        assert!(matches!(plan, MethodPlan::Keep));
+    }
+
+    #[test]
+    fn install_method_plan_takes_a_single_foreign_method() {
+        use pkg::InstallMethod::*;
+        let plan = plan_install_method(vec![detected(DockerCompose, "compose.yml")]);
+        assert!(matches!(plan, MethodPlan::Auto(_)));
+        assert_eq!(kinds(&plan), [DockerCompose]);
+    }
+
+    #[test]
+    fn install_method_plan_asks_with_the_own_manifest_first() {
+        use pkg::InstallMethod::*;
+        // Detection order, as `pkg::detect` reports it: stack, manifest,
+        // compose, Dockerfile — the stack collapses into the asc.yaml the
+        // install would actually read.
+        let plan = plan_install_method(vec![
+            detected(AscStack, "asc.stack.yaml"),
+            detected(AscManifest, "asc.yaml"),
+            detected(DockerCompose, "compose.yml"),
+            detected(Dockerfile, "Dockerfile"),
+        ]);
+        assert!(matches!(plan, MethodPlan::Ask(_)));
+        assert_eq!(kinds(&plan), [AscManifest, DockerCompose, Dockerfile]);
+
+        let plan = plan_install_method(vec![
+            detected(DockerCompose, "compose.yml"),
+            detected(Dockerfile, "Dockerfile"),
+        ]);
+        assert_eq!(kinds(&plan), [DockerCompose, Dockerfile]);
+    }
+
+    #[test]
+    fn install_method_rows_and_choices() {
+        use pkg::InstallMethod::*;
+        i18n::set_lang(Lang::En);
+        let mut compose = detected(DockerCompose, "deploy/compose.yml");
+        compose.items = vec!["web".into(), "db".into()];
+        assert_eq!(
+            method_label(&compose),
+            "docker compose — deploy/compose.yml (web, db)"
+        );
+        assert_eq!(
+            method_label(&detected(Dockerfile, "docker/Dockerfile")),
+            "Dockerfile — docker/Dockerfile"
+        );
+        assert_eq!(
+            method_label(&detected(AscManifest, "asc.yaml")),
+            "its own asc.yaml"
+        );
+        assert_eq!(method_choice(&detected(AscManifest, "asc.yaml")), None);
+        assert_eq!(method_choice(&detected(AscStack, "asc.stack.yaml")), None);
+        assert_eq!(method_choice(&compose), Some(DockerCompose));
+    }
+
+    #[test]
+    fn install_method_accepts_docker_compose() {
+        let parsed = Cli::try_parse_from([
+            "asc",
+            "install",
+            "git@github.com:owner/repo.git",
+            "--method",
+            "docker-compose",
+            "--name",
+            "x",
+        ])
+        .expect("`--method docker-compose` parses");
+        let Some(Command::Install { method, name, .. }) = parsed.command else {
+            panic!("expected `asc install`");
+        };
+        assert_eq!(method, Some(InstallMethodArg::DockerCompose));
+        assert_eq!(name.as_deref(), Some("x"));
+        assert_eq!(
+            pkg::InstallMethod::from(InstallMethodArg::DockerCompose),
+            pkg::InstallMethod::DockerCompose
+        );
+
+        // `asc app install` carries the same flag.
+        let parsed = Cli::try_parse_from([
+            "asc",
+            "app",
+            "install",
+            "https://github.com/owner/repo",
+            "--method",
+            "docker-compose",
+        ])
+        .expect("`asc app install --method docker-compose` parses");
+        let Some(Command::App {
+            action: AppAction::Install { method, .. },
+        }) = parsed.command
+        else {
+            panic!("expected `asc app install`");
+        };
+        assert_eq!(method, Some(InstallMethodArg::DockerCompose));
+
+        assert_eq!(
+            pkg::InstallMethod::from(InstallMethodArg::Dockerfile),
+            pkg::InstallMethod::Dockerfile
+        );
+        assert!(
+            Cli::try_parse_from(["asc", "install", "git@h:o/r", "--method", "helm"]).is_err(),
+            "detected-only kinds are not accepted"
+        );
+    }
+
+    #[test]
+    fn port_label_renders_transport_docker_style() {
+        let direct = |protocol| port_label(PublishedPort::direct(27015, protocol));
+        assert_eq!(direct(PortProtocol::Tcp), "27015/tcp");
+        assert_eq!(direct(PortProtocol::Udp), "27015/udp");
+        // `both` shares the same port across transports.
+        assert_eq!(direct(PortProtocol::Both), "27015/tcp+udp");
+    }
+
+    #[test]
+    fn help_urls_use_the_canonical_docs_domain_for_both_languages() {
+        i18n::set_lang(Lang::En);
+        assert_eq!(
+            docs_url(&["asc".into(), "install".into()]),
+            "https://docs.adminservice.cloud/commands/install"
+        );
+
+        i18n::set_lang(Lang::Ru);
+        assert_eq!(
+            docs_url(&[
+                "asc".into(),
+                "backup".into(),
+                "storage".into(),
+                "add".into()
+            ]),
+            "https://docs.adminservice.cloud/ru/commands/backup#storage-add"
+        );
+    }
+
+    #[test]
+    fn port_label_shows_the_mapping_only_when_the_sides_differ() {
+        let remapped = PublishedPort {
+            host: 8080,
+            container: 3000,
+            protocol: PortProtocol::Tcp,
+        };
+        assert_eq!(port_label(remapped), "8080->3000/tcp");
+        // Same number on both sides stays a bare port — the overwhelming
+        // majority of packages, and `8080->8080/tcp` reads as noise.
+        assert_eq!(
+            port_label(PublishedPort {
+                host: 8080,
+                container: 8080,
+                protocol: PortProtocol::Tcp,
+            }),
+            "8080/tcp"
+        );
+    }
+
+    #[test]
+    fn shortages_cover_ram_cpu_and_the_apps_filesystem() {
+        let req: asc_daemon::daemon::pkg::manifest::Requirements =
+            serde_yaml::from_str("{ ram: 4G, disk: 80G, cpu: 4 }").unwrap();
+        let metrics = SystemMetrics {
+            timestamp: 0,
+            cpu: CpuMetrics {
+                usage_percent: None,
+                cores: 2,
+                load1: 0.0,
+                load5: 0.0,
+                load15: 0.0,
+            },
+            memory: MemoryMetrics {
+                total: 8 << 30,
+                used: 7 << 30,
+                available: 1 << 30,
+                swap_total: 0,
+                swap_used: 0,
+            },
+            disks: vec![
+                DiskMetrics {
+                    mount: "/".into(),
+                    filesystem: "ext4".into(),
+                    total: 100 << 30,
+                    used: 50 << 30,
+                    available: 50 << 30,
+                },
+                DiskMetrics {
+                    mount: "/asc".into(),
+                    filesystem: "ext4".into(),
+                    total: 200 << 30,
+                    used: 100 << 30,
+                    available: 100 << 30,
+                },
+            ],
+            network: vec![],
+            disk_io: vec![],
+            gpus: vec![],
+            temperatures: vec![],
+            fans: vec![],
+            uptime_secs: 0,
+        };
+        // RAM 4G > 1G free and CPU 4 > 2 cores are short; the disk check
+        // uses the longest matching mount (/asc, 100G free) — enough for 80G.
+        let short = resource_shortages(&req, &metrics, std::path::Path::new("/asc/apps/cs2"));
+        assert_eq!(short.len(), 2, "got: {short:?}");
+        assert!(short[0].starts_with("RAM"), "got: {short:?}");
+        assert!(short[1].starts_with("CPU"), "got: {short:?}");
+
+        // The same app on the root filesystem (50G free) is short on disk.
+        let short = resource_shortages(&req, &metrics, std::path::Path::new("/opt/apps/cs2"));
+        assert!(
+            short.iter().any(|s| s.starts_with("disk")),
+            "got: {short:?}"
+        );
+    }
 }

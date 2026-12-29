@@ -2470,15 +2470,7 @@ async fn create_archive(
 ) -> Result<Response, ApiError> {
     let format = match body.format.as_str() {
         "" | "tar.gz" | "tar_gz" => files::ArchiveFormat::TarGz,
-        "zip" => {
-            return Ok((
-                StatusCode::NOT_IMPLEMENTED,
-                Json(serde_json::json!({
-                    "error": "zip archives are not supported yet; use tar.gz",
-                })),
-            )
-                .into_response());
-        }
+        "zip" => files::ArchiveFormat::Zip,
         other => {
             return Ok((
                 StatusCode::BAD_REQUEST,

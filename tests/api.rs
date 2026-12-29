@@ -657,50 +657,53 @@ mod files {
     #[tokio::test]
     async fn archive_and_extract_round_trip_and_refuse_overwrite() {
         let (state, ws) = test_state();
-        let archive = ws.path().join("selected.tgz");
-        let destination = ws.path().join("restored");
-        std::fs::write(ws.path().join("note"), b"hello").unwrap();
-        let create = serde_json::json!({
-            "directory": ws.path(),
-            "names": ["note"],
-            "archive_path": archive,
-        });
-        let (status, body) = super::rest::call(
-            &state,
-            "POST",
-            "/v1/files/archive",
-            Some(TOKEN),
-            Some(create.clone()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        assert_eq!(body["files"], 1);
-        assert_eq!(body["bytes"], std::fs::metadata(&archive).unwrap().len());
-        let extract = serde_json::json!({
-            "archive_path": archive,
-            "destination_directory": destination,
-        });
-        let (status, body) = super::rest::call(
-            &state,
-            "POST",
-            "/v1/files/extract",
-            Some(TOKEN),
-            Some(extract.clone()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        assert_eq!(body["entry"]["name"], "restored");
-        assert_eq!(body["entry"]["kind"], "directory");
-        assert_eq!(body["bytes"], 5);
-        assert_eq!(body["files"], 1);
-        assert_eq!(std::fs::read(destination.join("note")).unwrap(), b"hello");
-        for (route, body) in [
-            ("/v1/files/archive", create),
-            ("/v1/files/extract", extract),
-        ] {
-            let (status, _) =
-                super::rest::call(&state, "POST", route, Some(TOKEN), Some(body)).await;
-            assert_eq!(status, StatusCode::CONFLICT);
+        for (format, name) in [("tar.gz", "selected.tgz"), ("zip", "selected.zip")] {
+            let archive = ws.path().join(name);
+            let destination = ws.path().join(format!("restored-{format}"));
+            std::fs::write(ws.path().join("note"), b"hello").unwrap();
+            let create = serde_json::json!({
+                "format": format,
+                "directory": ws.path(),
+                "names": ["note"],
+                "archive_path": archive,
+            });
+            let (status, body) = super::rest::call(
+                &state,
+                "POST",
+                "/v1/files/archive",
+                Some(TOKEN),
+                Some(create.clone()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            assert_eq!(body["files"], 1);
+            assert_eq!(body["bytes"], std::fs::metadata(&archive).unwrap().len());
+            let extract = serde_json::json!({
+                "archive_path": archive,
+                "destination_directory": destination,
+            });
+            let (status, body) = super::rest::call(
+                &state,
+                "POST",
+                "/v1/files/extract",
+                Some(TOKEN),
+                Some(extract.clone()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            assert_eq!(body["entry"]["name"], format!("restored-{format}"));
+            assert_eq!(body["entry"]["kind"], "directory");
+            assert_eq!(body["bytes"], 5);
+            assert_eq!(body["files"], 1);
+            assert_eq!(std::fs::read(destination.join("note")).unwrap(), b"hello");
+            for (route, body) in [
+                ("/v1/files/archive", create),
+                ("/v1/files/extract", extract),
+            ] {
+                let (status, _) =
+                    super::rest::call(&state, "POST", route, Some(TOKEN), Some(body)).await;
+                assert_eq!(status, StatusCode::CONFLICT);
+            }
         }
     }
 

@@ -2303,11 +2303,7 @@ fn archive_format_from_pb(value: i32) -> Result<files::ArchiveFormat, Status> {
         Ok(pb::ArchiveFormat::Unspecified) | Ok(pb::ArchiveFormat::TarGz) => {
             Ok(files::ArchiveFormat::TarGz)
         }
-        // Reserved in the contract, not implemented yet (see docs/files.md):
-        // adding a zip encoder is not worth the dependency weight today.
-        Ok(pb::ArchiveFormat::Zip) => Err(Status::unimplemented(
-            "zip archives are not supported yet; use tar.gz",
-        )),
+        Ok(pb::ArchiveFormat::Zip) => Ok(files::ArchiveFormat::Zip),
         Err(_) => Err(Status::invalid_argument("invalid archive format")),
     }
 }

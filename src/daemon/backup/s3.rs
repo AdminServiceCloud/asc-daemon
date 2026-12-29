@@ -76,6 +76,7 @@ impl S3 {
         let (scheme, host) = parse_endpoint(endpoint.unwrap_or(""), &region)?;
         let virtual_hosted = host.ends_with("amazonaws.com") && !bucket.contains('.');
         let config = ureq::Agent::config_builder()
+            .tls_config(crate::daemon::http_tls().build())
             // Error bodies carry S3's <Code>/<Message> — read them instead of
             // getting an opaque "status 403".
             .http_status_as_error(false)

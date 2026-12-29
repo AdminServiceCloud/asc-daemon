@@ -204,11 +204,7 @@ pub fn probe_http(
         .timeout_global(Some(timeout))
         .http_status_as_error(false)
         .max_redirects(0)
-        .tls_config(
-            ureq::tls::TlsConfig::builder()
-                .disable_verification(true)
-                .build(),
-        )
+        .tls_config(crate::daemon::http_tls().disable_verification(true).build())
         .build()
         .into();
     let started = Instant::now();

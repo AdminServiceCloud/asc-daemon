@@ -45,9 +45,8 @@ fn challenge_dir(paths: &Paths) -> PathBuf {
 }
 
 fn random_token() -> String {
-    use rustls::crypto::ring::default_provider;
     let mut bytes = [0u8; 16];
-    let _ = default_provider().secure_random.fill(&mut bytes);
+    let _ = crate::daemon::tls_provider().secure_random.fill(&mut bytes);
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -76,6 +75,7 @@ pub fn self_check(paths: &Paths, name: &str) -> SelfCheck {
         return SelfCheck::Inconclusive(format!("cannot write the probe: {err:#}"));
     }
     let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(crate::daemon::http_tls().build())
         .timeout_global(Some(Duration::from_secs(10)))
         .http_status_as_error(false)
         .build()

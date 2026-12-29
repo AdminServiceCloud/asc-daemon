@@ -162,7 +162,9 @@ fn build(
     key: PrivateKeyDer<'static>,
 ) -> Result<Materials> {
     let print = fingerprint(&certificates[0]);
-    let mut server_config = ServerConfig::builder()
+    let mut server_config = ServerConfig::builder_with_provider(crate::daemon::tls_provider())
+        .with_safe_default_protocol_versions()
+        .context("cannot select TLS protocol versions")?
         .with_no_client_auth()
         .with_single_cert(certificates, key)
         .context("certificate and key do not match")?;

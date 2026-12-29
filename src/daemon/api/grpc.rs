@@ -91,7 +91,9 @@ pub(super) fn to_status(err: anyhow::Error) -> Status {
             F::PermissionDenied(_) | F::Protected(_) | F::OutsideScope(_) => {
                 Status::permission_denied(msg)
             }
-            F::InvalidPath(_) | F::DestinationInsideSource { .. } => Status::invalid_argument(msg),
+            F::InvalidPath(_) | F::InvalidArchive(_) | F::DestinationInsideSource { .. } => {
+                Status::invalid_argument(msg)
+            }
             F::UnknownUser(_) | F::UnknownGroup(_) => Status::invalid_argument(msg),
             F::NotADirectory(_) | F::IsADirectory(_) | F::DirectoryNotEmpty(_) => {
                 Status::failed_precondition(msg)
@@ -2464,6 +2466,24 @@ impl FileService for Grpc {
             entry: Some(file_entry_to_pb(&entry)),
             bytes,
             files: file_count,
+        }))
+    }
+
+    async fn extract_archive(
+        &self,
+        request: Request<pb::ExtractArchiveRequest>,
+    ) -> Result<Response<pb::ExtractArchiveResponse>, Status> {
+        let ctx = ctx_of(&request);
+        let req = request.into_inner();
+        let (entry, bytes, files) = self
+            .0
+            .extract_archive(ctx, req.app_id, req.archive_path, req.destination_directory)
+            .await
+            .map_err(to_status)?;
+        Ok(Response::new(pb::ExtractArchiveResponse {
+            entry: Some(file_entry_to_pb(&entry)),
+            bytes,
+            files,
         }))
     }
 

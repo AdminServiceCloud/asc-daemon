@@ -2312,6 +2312,24 @@ impl ApiState {
         .await
     }
 
+    pub async fn extract_archive(
+        self: &Arc<Self>,
+        ctx: UserContext,
+        app_id: Option<String>,
+        archive_path: String,
+        destination_directory: String,
+    ) -> Result<(files::FileEntry, u64, u32)> {
+        self.blocking(move |s| {
+            let scope = s.app_file_scope(&ctx, &app_id)?;
+            Ok(files::extract_archive(
+                &archive_path,
+                &destination_directory,
+                scope.as_ref(),
+            )?)
+        })
+        .await
+    }
+
     /// Open a file for streaming download on a worker thread. Byte transfer
     /// does not fit [`Self::blocking`] (which hands back a single result):
     /// the read loop runs on its own `spawn_blocking` task, feeding chunks

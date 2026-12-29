@@ -1831,6 +1831,7 @@ service FileService {
   // A symbolic or hard link at path pointing at target.
   rpc CreateLink(CreateLinkRequest) returns (CreateLinkResponse);
   rpc CreateArchive(CreateArchiveRequest) returns (CreateArchiveResponse);
+  rpc ExtractArchive(ExtractArchiveRequest) returns (ExtractArchiveResponse);
   rpc ReadFile(ReadFileRequest) returns (stream FileChunk);
   rpc WriteFile(stream WriteFileRequest) returns (WriteFileResponse);
   // Change of mode and/or owner/group, chmod/chown-style: an unset field
@@ -4020,4 +4021,20 @@ message GetWireguardPeerConfigRequest {
 
 message GetWireguardPeerConfigResponse {
   string config = 1;
+}
+
+message ExtractArchiveRequest {
+  // Absolute path to a gzip-compressed tar archive.
+  string archive_path = 1;
+  // Absolute path to a new directory. Its parent must exist.
+  string destination_directory = 2;
+  // See ListDirectoryRequest.app_id. Confines both paths.
+  optional string app_id = 3;
+}
+
+message ExtractArchiveResponse {
+  // The new directory, total uncompressed file bytes and regular file count.
+  FileEntry entry = 1;
+  uint64 bytes = 2;
+  uint32 files = 3;
 }

@@ -104,6 +104,7 @@ dependencies = [
  "rcgen",
  "rmcp",
  "rusqlite",
+ "rustix",
  "rustls",
  "schemars",
  "semver",

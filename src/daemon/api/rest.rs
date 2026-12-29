@@ -148,6 +148,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/v1/files/copy", post(copy_path))
         .route("/v1/files/delete", post(delete_paths))
         .route("/v1/files/archive", post(create_archive))
+        .route("/v1/files/extract", post(extract_archive))
         .route("/v1/files/attributes", post(set_path_attributes))
         .route("/v1/files/identities", get(list_system_identities))
         .route(
@@ -373,7 +374,9 @@ impl IntoResponse for ApiError {
                 F::PermissionDenied(_) | F::Protected(_) | F::OutsideScope(_) => {
                     StatusCode::FORBIDDEN
                 }
-                F::InvalidPath(_) | F::DestinationInsideSource { .. } => StatusCode::BAD_REQUEST,
+                F::InvalidPath(_) | F::InvalidArchive(_) | F::DestinationInsideSource { .. } => {
+                    StatusCode::BAD_REQUEST
+                }
                 F::NotADirectory(_) | F::IsADirectory(_) | F::DirectoryNotEmpty(_) => {
                     StatusCode::CONFLICT
                 }
@@ -2494,7 +2497,34 @@ async fn create_archive(
             format,
         )
         .await?;
-    Ok((
+    Ok(archive_response(entry, bytes, file_count))
+}
+
+#[derive(Deserialize)]
+struct ExtractArchiveBody {
+    archive_path: String,
+    destination_directory: String,
+    app_id: Option<String>,
+}
+
+async fn extract_archive(
+    State(state): State<Arc<ApiState>>,
+    Extension(ctx): Extension<UserContext>,
+    Json(body): Json<ExtractArchiveBody>,
+) -> Result<Response, ApiError> {
+    let (entry, bytes, file_count) = state
+        .extract_archive(
+            ctx,
+            body.app_id,
+            body.archive_path,
+            body.destination_directory,
+        )
+        .await?;
+    Ok(archive_response(entry, bytes, file_count))
+}
+
+fn archive_response(entry: files::FileEntry, bytes: u64, file_count: u32) -> Response {
+    (
         StatusCode::CREATED,
         Json(serde_json::json!({
             "entry": file_entry_json(&entry),
@@ -2502,7 +2532,7 @@ async fn create_archive(
             "files": file_count,
         })),
     )
-        .into_response())
+        .into_response()
 }
 
 #[derive(Deserialize)]

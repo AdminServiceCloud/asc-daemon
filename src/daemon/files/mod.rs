@@ -377,8 +377,7 @@ pub fn list_directory(
     let dir = std::fs::read_dir(&target).map_err(|e| FileError::io(&target, e))?;
     for entry in dir {
         let Ok(entry) = entry else { continue };
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !include_hidden && name.starts_with('.') {
+        if !include_hidden && entry.file_name().as_encoded_bytes().starts_with(b".") {
             continue;
         }
         if let Ok(descr) = describe_with_cache(&entry.path(), &mut cache) {
@@ -386,13 +385,8 @@ pub fn list_directory(
         }
     }
     let total_entries = entries.len() as u64;
-    entries.sort_by(|a, b| {
-        let a_dir = a.kind == FileKind::Directory;
-        let b_dir = b.kind == FileKind::Directory;
-        b_dir
-            .cmp(&a_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    entries
+        .sort_by_cached_key(|entry| (entry.kind != FileKind::Directory, entry.name.to_lowercase()));
     let truncated = entries.len() > MAX_LISTING_ENTRIES;
     entries.truncate(MAX_LISTING_ENTRIES);
     Ok(Listing {
@@ -1013,6 +1007,20 @@ mod tests {
             .map(|e| e.name.clone())
             .collect();
         assert!(names.contains(&".hidden".to_string()));
+    }
+
+    #[test]
+    fn list_directory_sorts_directories_first_and_ignores_case() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["Z", "a"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        for name in ["B", "a.txt", "Ё", "я"] {
+            std::fs::write(dir.path().join(name), b"").unwrap();
+        }
+        let listing = list_directory(dir.path().to_str().unwrap(), true, None).unwrap();
+        let names: Vec<_> = listing.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["a", "Z", "a.txt", "B", "я", "Ё"]);
     }
 
     #[test]

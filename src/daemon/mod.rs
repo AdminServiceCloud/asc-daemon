@@ -27,3 +27,14 @@ pub mod service;
 pub mod users;
 pub mod webserver;
 pub mod wireguard;
+
+/// Keep ring across all release targets without adding CMake to the cross builds.
+#[expect(deprecated, reason = "rustls 0.23.48 deprecated the ring provider")]
+fn tls_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    rustls::crypto::ring::default_provider().into()
+}
+
+/// ureq 3.6 requires an explicit provider when built without aws-lc-rs.
+fn http_tls() -> ureq::tls::TlsConfigBuilder {
+    ureq::tls::TlsConfig::builder().unversioned_rustls_crypto_provider(tls_provider())
+}

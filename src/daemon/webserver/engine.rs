@@ -539,6 +539,7 @@ fn install_dnf(os: &OsRelease, progress: Progress<'_>) -> Result<bool> {
 
 fn download_text(url: &str) -> Result<String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(crate::daemon::http_tls().build())
         .timeout_global(Some(std::time::Duration::from_secs(30)))
         .build()
         .into();

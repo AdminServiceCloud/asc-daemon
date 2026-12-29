@@ -124,6 +124,7 @@ pub fn parse_list(body: &str) -> Result<Vec<String>> {
 
 fn fetch(url: &str) -> Result<Vec<String>> {
     let agent = ureq::Agent::config_builder()
+        .tls_config(crate::daemon::http_tls().build())
         .timeout_global(Some(std::time::Duration::from_secs(20)))
         .build()
         .new_agent();

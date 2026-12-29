@@ -59,7 +59,7 @@ pub fn check_pair(cert_pem: &str, key_pem: &str) -> Result<()> {
     let certs = chain(cert_pem)?;
     let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
         .context("the private key is not valid PEM (PKCS#8, PKCS#1 or SEC1)")?;
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::daemon::tls_provider();
     rustls::sign::CertifiedKey::from_der(certs, key, &provider)
         .map_err(|e| anyhow::anyhow!("the private key does not match the certificate: {e}"))?;
     Ok(())

@@ -910,6 +910,7 @@ fn run_http(
     timeout_secs: u32,
 ) -> Result<Outcome> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(crate::daemon::http_tls().build())
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(timeout_secs as u64)))
         .build()

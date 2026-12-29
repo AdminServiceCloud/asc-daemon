@@ -23,9 +23,9 @@ use bollard::models::{
 };
 use bollard::query_parameters::{
     AttachContainerOptions, BuildImageOptionsBuilder, BuilderVersion, CreateContainerOptions,
-    CreateImageOptions, KillContainerOptions, ListContainersOptions, ListImagesOptions,
-    LogsOptions, RemoveContainerOptions, RemoveImageOptions, StartContainerOptions, StatsOptions,
-    StopContainerOptions,
+    CreateImageOptions, InspectImageOptions, KillContainerOptions, ListContainersOptions,
+    ListImagesOptions, LogsOptions, RemoveContainerOptions, RemoveImageOptions,
+    StartContainerOptions, StatsOptions, StopContainerOptions,
 };
 use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -125,7 +125,11 @@ const CONNECT_TIMEOUT_SECS: u64 = 120;
 /// fails fast when the socket file is missing; live errors surface per call.
 pub fn connect(cfg: &DockerConfig) -> Result<Docker> {
     let socket = cfg.socket.to_string_lossy();
-    Docker::connect_with_unix(&socket, CONNECT_TIMEOUT_SECS, bollard::API_DEFAULT_VERSION)
+    // Keep requests unversioned so older Engines can select their own API.
+    // connect_with_unix would pin every request to bollard's newest version.
+    let path = socket.strip_prefix("unix://").unwrap_or(&socket);
+    Docker::connect_with_host(&format!("unix://{path}"))
+        .map(|docker| docker.with_timeout(std::time::Duration::from_secs(CONNECT_TIMEOUT_SECS)))
         .map_err(|err| friendly(cfg, err))
 }
 
@@ -187,8 +191,7 @@ pub fn start(cfg: &DockerConfig, container: &str) -> Result<()> {
             .start_container(container, None::<StartContainerOptions>)
             .await
         {
-            Ok(()) => Ok(()),
-            Err(e) if status_of(&e) == Some(304) => Ok(()),
+            Ok(_) => Ok(()),
             Err(e) => Err(friendly(cfg, e)),
         }
     })
@@ -203,8 +206,7 @@ pub fn stop(cfg: &DockerConfig, container: &str) -> Result<()> {
             ..Default::default()
         };
         match docker.stop_container(container, Some(opts)).await {
-            Ok(()) => Ok(()),
-            Err(e) if status_of(&e) == Some(304) => Ok(()),
+            Ok(_) => Ok(()),
             Err(e) => Err(friendly(cfg, e)),
         }
     })
@@ -1044,7 +1046,10 @@ pub fn stats_usage(cfg: &DockerConfig, container: &str) -> Result<Option<Contain
 pub fn image_size(cfg: &DockerConfig, image: &str) -> Result<Option<u64>> {
     block_on(async {
         let docker = connect(cfg)?;
-        match docker.inspect_image(image).await {
+        match docker
+            .inspect_image(image, None::<InspectImageOptions>)
+            .await
+        {
             Ok(info) => Ok(info.size.map(|s| s.max(0) as u64)),
             Err(e) if status_of(&e) == Some(404) => Ok(None),
             Err(e) => Err(friendly(cfg, e)),
@@ -1064,7 +1069,10 @@ pub fn ensure_pulled(
 ) -> Result<()> {
     block_on(async {
         let docker = connect(cfg)?;
-        match docker.inspect_image(image).await {
+        match docker
+            .inspect_image(image, None::<InspectImageOptions>)
+            .await
+        {
             Ok(_) => Ok(()),
             Err(e) if status_of(&e) == Some(404) => {
                 pull(&docker, image, auth, report)
@@ -1094,7 +1102,10 @@ pub struct LocalImage {
 pub fn inspect_local_image(cfg: &DockerConfig, image: &str) -> Result<Option<LocalImage>> {
     block_on(async {
         let docker = connect(cfg)?;
-        match docker.inspect_image(image).await {
+        match docker
+            .inspect_image(image, None::<InspectImageOptions>)
+            .await
+        {
             Ok(info) => Ok(Some(LocalImage {
                 id: info.id.unwrap_or_default(),
                 repo_digests: info.repo_digests.unwrap_or_default(),
@@ -1270,7 +1281,7 @@ pub fn image_uid_gid(cfg: &DockerConfig, image: &str) -> Result<Option<(u32, u32
     block_on(async {
         let docker = connect(cfg)?;
         let info = docker
-            .inspect_image(image)
+            .inspect_image(image, None::<InspectImageOptions>)
             .await
             .map_err(|e| friendly(cfg, e))?;
         let user = info.config.and_then(|c| c.user).unwrap_or_default();

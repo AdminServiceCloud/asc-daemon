@@ -5,7 +5,7 @@
 //! control-plane operations. Proves the socket path, request routing and
 //! response parsing without requiring a real Docker daemon.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -21,13 +21,17 @@ type Hits = Arc<Mutex<Vec<String>>>;
 fn spawn_mock(socket: PathBuf) -> Hits {
     let hits: Hits = Arc::new(Mutex::new(Vec::new()));
     let hits_srv = Arc::clone(&hits);
+    // The socket path appears before listen() completes. Start the mock
+    // only after it can accept the Docker client's first request.
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         rt.block_on(async move {
-            let listener = UnixListener::bind(&socket).unwrap();
+            let listener = UnixListener::from_std(listener).unwrap();
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let hits = Arc::clone(&hits_srv);
@@ -142,6 +146,9 @@ fn route(method: &str, raw_path: &str, seen: &[String]) -> (&'static str, String
             "500 Internal Server Error",
             r#"{"message":"server exploded"}"#.into(),
         );
+    }
+    if path.contains("/containers/unchanged/") {
+        return ("304 Not Modified", String::new());
     }
     if path.ends_with("/start") {
         return ("204 No Content", String::new());
@@ -284,21 +291,10 @@ const DISK_USAGE: &str = r#"{
   "BuildCacheUsage": {"ActiveCount": 0, "TotalCount": 1, "Reclaimable": 1048576, "TotalSize": 1048576}
 }"#;
 
-fn wait_for_socket(path: &Path) {
-    for _ in 0..50 {
-        if path.exists() {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    panic!("mock docker socket never appeared at {}", path.display());
-}
-
 fn test_cfg() -> (DockerConfig, tempfile::TempDir, Hits) {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("docker.sock");
     let hits = spawn_mock(socket.clone());
-    wait_for_socket(&socket);
     (DockerConfig { socket }, dir, hits)
 }
 
@@ -309,6 +305,9 @@ fn lifecycle_over_engine_api() {
     docker::start(&cfg, "asc-demo").unwrap();
     docker::stop(&cfg, "asc-demo").unwrap();
     docker::restart(&cfg, "asc-demo").unwrap();
+    // An already started or stopped container is also a successful outcome.
+    docker::start(&cfg, "unchanged").unwrap();
+    docker::stop(&cfg, "unchanged").unwrap();
     assert!(docker::running(&cfg, "asc-demo").unwrap());
     // A 404 from inspect reads as "not running", never an error.
     assert!(!docker::running(&cfg, "missing").unwrap());
@@ -317,7 +316,7 @@ fn lifecycle_over_engine_api() {
     let seen = hits.lock().unwrap().clone();
     assert!(
         seen.iter()
-            .any(|h| h.contains("/containers/asc-demo/start"))
+            .any(|h| h.starts_with("POST /containers/asc-demo/start"))
     );
     assert!(seen.iter().any(|h| h.contains("/containers/asc-demo/stop")));
     assert!(

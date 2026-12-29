@@ -30,9 +30,9 @@ anyhow = "1"
 # an untyped protobuf blob there instead — aborting the whole build stream.
 # It pulls in `rustls` transitively (`ssl_providerless`), but with no crypto
 # provider selected (bollard's own rustls dep has default-features off) and
-# unreachable here (we only ever `connect_with_unix`), so it stays inert.
+# unreachable here (we only connect to a Unix socket), so it stays inert.
 # `time` is its own hard requirement for the session's OAuth code path.
-bollard = { version = "0.21", default-features = false, features = ["pipe", "buildkit_providerless", "time"] }
+bollard = { version = "0.22", default-features = false, features = ["pipe", "buildkit_providerless", "time"] }
 # Parses the RFC3339 `StartedAt` string bollard hands back from container
 # inspect into a unix timestamp for app uptime; already in the
 # dependency graph transitively through bollard itself.
@@ -84,7 +84,7 @@ schemars = "1"
 # jobs. rustls with the ring provider — the same TLS stack the API
 # listener already carries, so no OpenSSL and cross-compilation stays pure;
 # webpki roots are bundled, the host's CA store is not required.
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+ureq = { version = "3.6.1", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 # ACME client for the web server's Let's Encrypt certificates:
 # ring provider and hyper-rustls, the TLS stack the API already carries —
 # default features would pull aws-lc-rs and its C/cmake build into the cross
@@ -97,7 +97,7 @@ x509-parser = "0.18"
 # mirrors every app's `.asc/`. `bundled` compiles SQLite itself — no system
 # libsqlite3, and the same C toolchain `cross` already provides for ring
 # builds it for every release target.
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 [build-dependencies]
 # protox РєРѕРјРїРёР»РёСЂСѓРµС‚ .proto Р±РµР· РІРЅРµС€РЅРµРіРѕ protoc вЂ” СЃР±РѕСЂРєР° РіРµСЂРјРµС‚РёС‡РЅР°

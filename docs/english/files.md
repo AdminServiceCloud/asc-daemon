@@ -12,6 +12,7 @@
 - An operator uploads a config from the Files tab: `PUT /v1/files/content?path=/etc/nginx/sites-available&name=app.conf`.
 - An operator downloads a file: `GET /v1/files/content?path=/var/log/app.log`.
 - An operator archives a few files before downloading: `POST /v1/files/archive`.
+- To restore a selection without overwriting existing files, extract the archive to a new directory with `POST /v1/files/extract`.
 - CLI users and scripts use the same REST surface directly with a token, like the rest of the daemon API.
 
 ## 🏗️ Technical design
@@ -55,7 +56,9 @@ An upload is written to a temporary file next to the target (`.asc-upload-<rando
 
 ### Archiving
 
-Only `tar.gz` is supported (`tar` + `flate2`, already daemon dependencies). The `zip` format is reserved in the protocol and answers `UNIMPLEMENTED` — adding a zip encoder would complicate the aarch64/armv7 cross-build matrix with its own set of optional dependencies, and minimal dependencies is a project rule. An archive contains exactly the requested names, with no symlink members.
+Creation produces a new `tar.gz` file, preserves empty directories and skips symlinks. Existing files are never replaced. ZIP is reserved in the protocol.
+
+Extraction accepts gzip-compressed tar archives (`.tar.gz` or `.tgz`). Both the archive and the new destination directory must be within the caller's scope. Only regular files and directories with relative paths are accepted. Parent traversal, links and special files are rejected. The daemon limits the entry count and expanded size. The response includes the destination entry, uncompressed bytes and file count. The original archive is preserved.
 
 ### Limits
 
@@ -79,6 +82,7 @@ Directory listing is capped at **10,000 entries**; past the cap, the response ca
 | `POST /v1/files/copy {"source","destination","overwrite","app_id"?}` | `FileService.CopyPath` | Copy |
 | `POST /v1/files/delete {"paths":[...],"recursive","app_id"?}` | `FileService.DeletePaths` | Delete; best-effort — one failure does not abort the rest |
 | `POST /v1/files/archive {"directory","names","archive_path","format","app_id"?}` | `FileService.CreateArchive` | Archive into `tar.gz` |
+| `POST /v1/files/extract {"archive_path","destination_directory","app_id"?}` | `FileService.ExtractArchive` | Extract into a new directory |
 | `GET /v1/files/content?path=&offset=&app_id=` | `FileService.ReadFile` (stream) | Download, resumable via `offset` |
 | `PUT /v1/files/content?path=&name=&overwrite=&app_id=` | `FileService.WriteFile` (stream) | Upload |
 | `POST /v1/files/attributes {"path","mode"?,"owner"?,"group"?,"app_id"?}` | `FileService.SetPathAttributes` | Change mode and/or owner/group (by name) |
@@ -87,5 +91,7 @@ Directory listing is capped at **10,000 entries**; past the cap, the response ca
 `app_id` (query param on REST, field on every gRPC request above) is optional everywhere: unset means the node-wide behavior described earlier in this document; set means app-scoped (see above).
 
 ## 🔗 Related
+
+- DMN-167 — large directory listings and archive creation and extraction.
 
 - [📁 sftp](sftp.md) — a neighboring but separate feature: an operator's own SFTP client, chrooted per application.

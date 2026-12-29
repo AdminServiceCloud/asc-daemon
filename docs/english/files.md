@@ -58,7 +58,9 @@ An upload is written to a temporary file next to the target (`.asc-upload-<rando
 
 Creation produces a new `tar.gz` file, preserves empty directories and skips symlinks. Existing files are never replaced. ZIP is reserved in the protocol.
 
-Extraction accepts gzip-compressed tar archives (`.tar.gz` or `.tgz`). Both the archive and the new destination directory must be within the caller's scope. Only regular files and directories with relative paths are accepted. Parent traversal, links and special files are rejected. The daemon limits the entry count and expanded size. The response includes the destination entry, uncompressed bytes and file count. The original archive is preserved.
+Extraction accepts gzip-compressed tar archives (`.tar.gz` or `.tgz`). Both the archive and the new destination directory must be within the caller's scope. Only regular files and directories with relative paths are accepted. Parent traversal, links and special files are rejected. The response includes the destination entry, uncompressed bytes and file count. The original archive is preserved.
+
+One extraction can contain up to 100,000 entries at a maximum depth of 128 components, with up to 10 GiB of file contents. The expanded tar stream has an additional 256 MiB allowance for headers and padding.
 
 ### Limits
 

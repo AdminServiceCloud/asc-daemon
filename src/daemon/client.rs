@@ -592,15 +592,28 @@ impl Daemon {
             body["version"] = version.into();
         }
         let path = format!("/v1/apps/{reference}/upgrade-scoped");
-        let (status, json) = self
+        let (status, bytes) = self
             .rt
-            .block_on(self.roundtrip(Method::POST, &path, Some(body)))
+            .block_on(self.roundtrip_bytes(Method::POST, &path, Some(body)))
             .with_context(|| format!("cannot reach the daemon at {}", self.socket.display()))?;
+        // An unknown REST route can reach the old daemon's gRPC fallback,
+        // which returns HTTP 200 with grpc-status 12 and an empty body.
+        let json: Value = serde_json::from_slice(&bytes).unwrap_or_default();
         if status == StatusCode::NOT_FOUND && json.is_null() {
             bail!(t(Msg::UpgradeScopedUnsupported));
         }
         if !status.is_success() {
             return Err(typed_error(&json));
+        }
+        let valid = match json["up_to_date"].as_bool() {
+            Some(true) => json["version"].is_string(),
+            Some(false) => {
+                json["to"].is_string() && (json["from"].is_null() || json["from"].is_string())
+            }
+            None => false,
+        };
+        if !valid || !json["id"].is_string() {
+            bail!(t(Msg::UpgradeScopedUnsupported));
         }
         Ok(upgrade_outcome(reference, &json))
     }
@@ -979,6 +992,21 @@ impl Daemon {
         path: &str,
         body: Option<Value>,
     ) -> Result<(StatusCode, Value)> {
+        let (status, bytes) = self.roundtrip_bytes(method, path, body).await?;
+        let json = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).context("malformed JSON from the daemon")?
+        };
+        Ok((status, json))
+    }
+
+    async fn roundtrip_bytes(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<(StatusCode, Bytes)> {
         let stream = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(&self.socket))
             .await
             .context("connection timed out")??;
@@ -1009,12 +1037,7 @@ impl Daemon {
         let response = sender.send_request(request).await?;
         let status = response.status();
         let bytes = response.into_body().collect().await?.to_bytes();
-        let json = if bytes.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_slice(&bytes).context("malformed JSON from the daemon")?
-        };
-        Ok((status, json))
+        Ok((status, bytes))
     }
 }
 

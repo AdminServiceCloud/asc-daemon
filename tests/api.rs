@@ -300,11 +300,27 @@ mod rest {
                 "/v1/apps/demo/upgrade-scoped",
                 post(move |Json(body): Json<Value>| async move {
                     tx.send(body).unwrap();
-                    Json(json!({"id":"demo","up_to_date":false,"to":"v2"}))
+                    Json(json!({"id":"demo","up_to_date":false,"from":"v1","to":"v2"}))
                 }),
             )
             // The older daemon has only this app's ordinary route.
-            .route("/v1/apps/old/upgrade", post(|| async { StatusCode::OK }));
+            .route("/v1/apps/old/upgrade", post(|| async { StatusCode::OK }))
+            .route(
+                "/v1/apps/grpc/upgrade-scoped",
+                post(|| async { [("content-type", "application/grpc"), ("grpc-status", "12")] }),
+            )
+            .route(
+                "/v1/apps/bad/upgrade-scoped",
+                post(|| async { "invalid JSON" }),
+            )
+            .route(
+                "/v1/apps/incomplete/upgrade-scoped",
+                post(|| async { Json(json!({"id":"demo","up_to_date":false})) }),
+            )
+            .route(
+                "/v1/apps/current/upgrade-scoped",
+                post(|| async { Json(json!({"id":"demo","up_to_date":true,"version":"v2"})) }),
+            );
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         tokio::task::spawn_blocking(move || {
             let daemon = Daemon::connect(&config).unwrap().unwrap();
@@ -329,10 +345,16 @@ mod rest {
             daemon
                 .upgrade_scoped("demo", None, &branch, &UpgradeMode::Full)
                 .unwrap();
-            let err = daemon
-                .upgrade_scoped("old", None, &branch, &mode)
-                .unwrap_err();
-            assert_eq!(err.to_string(), t(Msg::UpgradeScopedUnsupported));
+            assert!(matches!(
+                daemon.upgrade_scoped("current", None, &branch, &mode).unwrap(),
+                UpgradeOutcome::UpToDate { version, .. } if version == "v2"
+            ));
+            for app in ["old", "grpc", "bad", "incomplete"] {
+                let err = daemon
+                    .upgrade_scoped(app, None, &branch, &mode)
+                    .unwrap_err();
+                assert_eq!(err.to_string(), t(Msg::UpgradeScopedUnsupported), "{app}");
+            }
         })
         .await
         .unwrap();

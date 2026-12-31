@@ -352,7 +352,6 @@ pub(super) fn upgrade_locked(
         && !needs_apply
         && let (Some(installed), Some(fetched)) = (&from_commit, &to_commit)
         && installed == fetched
-        && (!matches!(target, UpgradeRef::Branch(_)) || meta.branch == checkout)
     {
         record_tracking(manager, &meta, target)?;
         return Ok(UpgradeOutcome::UpToDate {

@@ -36,4 +36,4 @@ pub use rebuild::{NotRebuildable, RebuildOutcome, rebuild};
 pub use registry::RegistryClient;
 pub use resources::{RequirementsNotMet, Shortage};
 pub use sources::SourceList;
-pub use upgrade::{UpgradeOutcome, UpgradeRef, upgrade, upgrade_to};
+pub use upgrade::{UpgradeMode, UpgradeOutcome, UpgradeRef, upgrade, upgrade_scoped, upgrade_to};

@@ -127,6 +127,14 @@ pub enum Msg {
     PkgUpgradedCommit,
     PkgUpToDate,
     PkgUpgradeStopFirst,
+    UpgradeServiceWithPullOnly,
+    UpgradeServiceComposeOnly,
+    UpgradePullGitOnly,
+    UpgradeInvalidService,
+    UpgradeBranchWithVersion,
+    UpgradePulled,
+    UpgradeServices,
+    UpgradeScopedUnsupported,
     AppOperationInProgress,
     AppNotRebuildable,
     RebuildServiceWithPull,
@@ -605,6 +613,38 @@ pub fn t(msg: Msg) -> &'static str {
         Msg::PkgUpToDate => (
             "App '{}' is already up to date ({})",
             "Приложение '{}' уже актуально ({})",
+        ),
+        Msg::UpgradeServiceWithPullOnly => (
+            "--service and --pull-only cannot be combined",
+            "--service и --pull-only нельзя использовать вместе",
+        ),
+        Msg::UpgradeServiceComposeOnly => (
+            "--service requires a Docker Compose app",
+            "--service доступен только для приложений Docker Compose",
+        ),
+        Msg::UpgradePullGitOnly => (
+            "--pull-only requires an app with a Git source",
+            "для --pull-only нужен Git-репозиторий с исходниками приложения",
+        ),
+        Msg::UpgradeInvalidService => (
+            "invalid or unknown Compose service '{}'",
+            "недопустимое или неизвестное имя сервиса Compose '{}'",
+        ),
+        Msg::UpgradeBranchWithVersion => (
+            "--branch cannot be combined with @version",
+            "--branch и @version нельзя использовать вместе",
+        ),
+        Msg::UpgradePulled => (
+            "Source for '{}' updated: {} → {}. Containers were left untouched.",
+            "Исходники приложения '{}' обновлены: {} → {}. Контейнеры остались без изменений.",
+        ),
+        Msg::UpgradeServices => (
+            "Updated services of '{}': {}",
+            "Обновлены сервисы приложения '{}': {}",
+        ),
+        Msg::UpgradeScopedUnsupported => (
+            "the daemon does not support these upgrade options — update the daemon",
+            "демон не поддерживает эти параметры обновления — обновите демон",
         ),
         Msg::PkgUpgradeStopFirst => (
             "app '{}' is running — stop it before upgrading: asc app stop {}",

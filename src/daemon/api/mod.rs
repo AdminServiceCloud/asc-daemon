@@ -1236,7 +1236,19 @@ impl ApiState {
         spec: String,
         target: pkg::UpgradeRef,
     ) -> Result<pkg::UpgradeOutcome> {
-        self.blocking(move |s| pkg::upgrade_to(&s.config, &ctx, &spec, &target, None))
+        self.upgrade_scoped(ctx, spec, target, pkg::UpgradeMode::Full)
+            .await
+    }
+
+    /// Keep the requested scope across the blocking worker boundary.
+    pub async fn upgrade_scoped(
+        self: &Arc<Self>,
+        ctx: UserContext,
+        spec: String,
+        target: pkg::UpgradeRef,
+        mode: pkg::UpgradeMode,
+    ) -> Result<pkg::UpgradeOutcome> {
+        self.blocking(move |s| pkg::upgrade_scoped(&s.config, &ctx, &spec, &target, &mode, None))
             .await
     }
 

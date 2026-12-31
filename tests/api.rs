@@ -225,6 +225,135 @@ mod rest {
     }
 
     #[tokio::test]
+    async fn upgrade_routes_reject_invalid_scope_before_touching_the_app() {
+        use serde_json::json;
+        let (state, _ws) = test_state();
+        install_fake_app(&state, "demo");
+        let legacy = "/v1/apps/demo/upgrade";
+        let scoped = "/v1/apps/demo/upgrade-scoped";
+        for (path, body) in [
+            (legacy, json!({"services": ["frontend"]})),
+            (legacy, json!({"pull_only": true})),
+            (legacy, json!({"mode": "pull_only"})),
+            (scoped, json!({})),
+            (scoped, json!({"mode": "unknown"})),
+            (scoped, json!({"mode": "full", "pull_only": true})),
+            (scoped, json!({"mode": "services"})),
+            (scoped, json!({"mode": "services", "services": []})),
+            (scoped, json!({"mode": "services", "services": [""]})),
+            (
+                scoped,
+                json!({"mode": "pull_only", "services": ["frontend"]}),
+            ),
+            (scoped, json!({"mode": "full", "services": ["frontend"]})),
+            (
+                scoped,
+                json!({"mode": "full", "version": "v1", "branch": "develop"}),
+            ),
+            (
+                scoped,
+                json!({"mode": "pull_only", "tag": "v1", "branch": "develop"}),
+            ),
+        ] {
+            let (status, _) = call(&state, "POST", path, Some(TOKEN), Some(body.clone())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path} {body}");
+        }
+        for body in [
+            json!({"mode": "services", "services": ["frontend", "backend"], "branch": "develop"}),
+            json!({"mode": "pull_only"}),
+        ] {
+            // Valid requests reach the worker, which rejects this local process app.
+            let (status, _) = call(&state, "POST", scoped, Some(TOKEN), Some(body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[tokio::test]
+    async fn upgrade_client_keeps_the_scope_on_the_socket_and_fails_closed_on_old_daemons() {
+        use asc_daemon::daemon::client::Daemon;
+        use asc_daemon::daemon::i18n::{Msg, t};
+        use asc_daemon::daemon::pkg::{UpgradeMode, UpgradeOutcome, UpgradeRef};
+        use axum::{
+            Json, Router,
+            routing::{get, post},
+        };
+        use serde_json::{Value, json};
+
+        let ws = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.api.socket = ws.path().join("asc.sock");
+        let listener = tokio::net::UnixListener::bind(&config.api.socket).unwrap();
+        let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let router = Router::new()
+            .route("/v1/health", get(|| async { Json(json!({})) }))
+            .route(
+                "/v1/apps/demo/upgrade",
+                post({
+                    let tx = tx.clone();
+                    move |Json(body): Json<Value>| async move {
+                        tx.send(body).unwrap();
+                        Json(json!({"id":"demo","up_to_date":true,"version":"v1"}))
+                    }
+                }),
+            )
+            .route(
+                "/v1/apps/demo/upgrade-scoped",
+                post(move |Json(body): Json<Value>| async move {
+                    tx.send(body).unwrap();
+                    Json(json!({"id":"demo","up_to_date":false,"to":"v2"}))
+                }),
+            )
+            // The older daemon has only this app's ordinary route.
+            .route("/v1/apps/old/upgrade", post(|| async { StatusCode::OK }));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        tokio::task::spawn_blocking(move || {
+            let daemon = Daemon::connect(&config).unwrap().unwrap();
+            assert!(matches!(
+                daemon.upgrade("demo", Some("v1")).unwrap(),
+                UpgradeOutcome::UpToDate { .. }
+            ));
+            let branch = UpgradeRef::Branch("develop".into());
+            let mode = UpgradeMode::Services(vec!["frontend".into(), "backend".into()]);
+            assert!(matches!(
+                daemon.upgrade_scoped("demo", None, &branch, &mode).unwrap(),
+                UpgradeOutcome::Upgraded { .. }
+            ));
+            daemon
+                .upgrade_scoped(
+                    "demo",
+                    Some("v2"),
+                    &UpgradeRef::Spec,
+                    &UpgradeMode::PullOnly,
+                )
+                .unwrap();
+            daemon
+                .upgrade_scoped("demo", None, &branch, &UpgradeMode::Full)
+                .unwrap();
+            let err = daemon
+                .upgrade_scoped("old", None, &branch, &mode)
+                .unwrap_err();
+            assert_eq!(err.to_string(), t(Msg::UpgradeScopedUnsupported));
+        })
+        .await
+        .unwrap();
+        assert_eq!(requests.try_recv().unwrap(), json!({"version":"v1"}));
+        assert_eq!(
+            requests.try_recv().unwrap(),
+            json!({"mode":"services","services":["frontend","backend"],"branch":"develop"})
+        );
+        assert_eq!(
+            requests.try_recv().unwrap(),
+            json!({"mode":"pull_only","version":"v2"})
+        );
+        assert_eq!(
+            requests.try_recv().unwrap(),
+            json!({"mode":"full","branch":"develop"})
+        );
+        assert!(requests.try_recv().is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn rejects_requests_without_token() {
         let (state, _ws) = test_state();
         let (status, body) = call(&state, "GET", "/v1/status", None, None).await;

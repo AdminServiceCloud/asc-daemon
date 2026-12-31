@@ -9,7 +9,7 @@ use std::process::Command;
 
 use asc_daemon::daemon::apps::{AppStore, UserContext};
 use asc_daemon::daemon::config::Config;
-use asc_daemon::daemon::pkg::{self, GitRef, UpgradeOutcome, UpgradeRef};
+use asc_daemon::daemon::pkg::{self, GitRef, UpgradeMode, UpgradeOutcome, UpgradeRef};
 
 fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
@@ -237,6 +237,75 @@ fn branch_installs_follow_their_branch() {
         UpgradeOutcome::Upgraded { to, .. } => assert_eq!(to, "v1.0.0"),
         other => panic!("expected an upgrade, got: {other:?}"),
     }
+}
+
+#[test]
+fn a_direct_manifest_allows_pull_only_but_rejects_services() {
+    if Command::new("git").arg("--version").output().is_err() {
+        eprintln!("skipping: git is not available");
+        return;
+    }
+    let ws = tempfile::tempdir().unwrap();
+    let repo = ws.path().join("demo");
+    seed_repo(&repo);
+    let (config, ctx, store) = workspace(ws.path());
+    let url = repo.display().to_string().replace('\\', "/");
+    pkg::install_from_git(
+        &config,
+        &ctx,
+        &url,
+        Some(GitRef::Tag("v1.0.0")),
+        None,
+        None,
+        None,
+        true,
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    let checkout = store.app_dir("demo").unwrap().join("repository");
+    let original = fs::read_to_string(checkout.join("asc.yaml")).unwrap();
+    git(&repo, &["checkout", "-q", "-b", "dev"]);
+    fs::write(repo.join("asc.yaml"), manifest("1.1.0-dev")).unwrap();
+    git(&repo, &["commit", "-q", "-am", "dev"]);
+    let target = UpgradeRef::Branch("dev".into());
+    let services = UpgradeMode::Services(vec!["web".into()]);
+    let err = pkg::upgrade_scoped(&config, &ctx, "demo", &target, &services, None).unwrap_err();
+    assert!(
+        format!("{err:#}").to_lowercase().contains("compose"),
+        "{err:#}"
+    );
+    assert_eq!(
+        fs::read_to_string(checkout.join("asc.yaml")).unwrap(),
+        original
+    );
+    assert_eq!(store.get("demo").unwrap().unwrap().branch, None);
+
+    let outcome =
+        pkg::upgrade_scoped(&config, &ctx, "demo", &target, &UpgradeMode::PullOnly, None).unwrap();
+    assert!(
+        matches!(outcome, UpgradeOutcome::Upgraded { .. }),
+        "{outcome:?}"
+    );
+    let meta = store.get("demo").unwrap().unwrap();
+    assert_eq!(meta.branch.as_deref(), Some("dev"));
+    assert_eq!(meta.version.as_deref(), Some("dev"));
+    assert_eq!(
+        fs::read_to_string(checkout.join("asc.yaml")).unwrap(),
+        manifest("1.1.0-dev")
+    );
+
+    // Applying the deferred update consumes it even when the branch has not moved.
+    assert!(matches!(
+        pkg::upgrade(&config, &ctx, "demo", None).unwrap(),
+        UpgradeOutcome::Upgraded { .. }
+    ));
+    assert!(matches!(
+        pkg::upgrade(&config, &ctx, "demo", None).unwrap(),
+        UpgradeOutcome::UpToDate { .. }
+    ));
 }
 
 /// An untagged repository has no version to move to, so the default branch is

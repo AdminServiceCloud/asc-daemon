@@ -557,33 +557,52 @@ impl Daemon {
         self.request(Method::GET, "/v1/metrics", None)
     }
 
-    /// Upgrade an app: `reference` is its id or custom name,
-    /// `version` an explicit tag (`None` — the newest one, or the tracked
-    /// branch of a direct repository install). The daemon clones with its own
-    /// git credentials, so there is no interactive auth setup on this path.
+    /// The original upgrade route remains available on older daemons.
     pub fn upgrade(&self, reference: &str, version: Option<&str>) -> Result<pkg::UpgradeOutcome> {
-        let body = serde_json::json!({ "version": version });
         let json = self.request(
             Method::POST,
             &format!("/v1/apps/{reference}/upgrade"),
-            Some(body),
+            Some(serde_json::json!({ "version": version })),
         )?;
-        let id = json["id"].as_str().unwrap_or(reference).to_string();
-        if json["up_to_date"].as_bool().unwrap_or(false) {
-            return Ok(pkg::UpgradeOutcome::UpToDate {
-                id,
-                version: json["version"].as_str().unwrap_or_default().to_string(),
-            });
+        Ok(upgrade_outcome(reference, &json))
+    }
+
+    /// Never retry a scoped request as an ordinary full upgrade. An old
+    /// daemon would ignore the new fields on its original route.
+    pub fn upgrade_scoped(
+        &self,
+        reference: &str,
+        version: Option<&str>,
+        target: &pkg::UpgradeRef,
+        mode: &pkg::UpgradeMode,
+    ) -> Result<pkg::UpgradeOutcome> {
+        let mut body = match mode {
+            pkg::UpgradeMode::Full => serde_json::json!({"mode": "full"}),
+            pkg::UpgradeMode::PullOnly => serde_json::json!({"mode": "pull_only"}),
+            pkg::UpgradeMode::Services(names) => {
+                serde_json::json!({"mode": "services", "services": names})
+            }
+        };
+        match target {
+            pkg::UpgradeRef::Spec => {}
+            pkg::UpgradeRef::Branch(branch) => body["branch"] = branch.as_str().into(),
+            pkg::UpgradeRef::Tag(tag) => body["tag"] = tag.as_str().into(),
         }
-        Ok(pkg::UpgradeOutcome::Upgraded {
-            id,
-            from: json["from"].as_str().map(str::to_string),
-            to: json["to"].as_str().unwrap_or_default().to_string(),
-            // Absent from an older daemon's answer: the CLI then
-            // prints the versions alone, as it did before.
-            from_commit: json["from_commit"].as_str().map(str::to_string),
-            to_commit: json["to_commit"].as_str().map(str::to_string),
-        })
+        if let Some(version) = version {
+            body["version"] = version.into();
+        }
+        let path = format!("/v1/apps/{reference}/upgrade-scoped");
+        let (status, json) = self
+            .rt
+            .block_on(self.roundtrip(Method::POST, &path, Some(body)))
+            .with_context(|| format!("cannot reach the daemon at {}", self.socket.display()))?;
+        if status == StatusCode::NOT_FOUND && json.is_null() {
+            bail!(t(Msg::UpgradeScopedUnsupported));
+        }
+        if !status.is_success() {
+            return Err(typed_error(&json));
+        }
+        Ok(upgrade_outcome(reference, &json))
     }
 
     /// Rebuild an app without changing its version: `service` narrows a
@@ -996,6 +1015,25 @@ impl Daemon {
             serde_json::from_slice(&bytes).context("malformed JSON from the daemon")?
         };
         Ok((status, json))
+    }
+}
+
+fn upgrade_outcome(reference: &str, json: &Value) -> pkg::UpgradeOutcome {
+    let id = json["id"].as_str().unwrap_or(reference).to_string();
+    if json["up_to_date"].as_bool().unwrap_or(false) {
+        return pkg::UpgradeOutcome::UpToDate {
+            id,
+            version: json["version"].as_str().unwrap_or_default().to_string(),
+        };
+    }
+    pkg::UpgradeOutcome::Upgraded {
+        id,
+        from: json["from"].as_str().map(str::to_string),
+        to: json["to"].as_str().unwrap_or_default().to_string(),
+        // Absent from an older daemon's answer: the CLI then
+        // prints the versions alone, as it did before.
+        from_commit: json["from_commit"].as_str().map(str::to_string),
+        to_commit: json["to_commit"].as_str().map(str::to_string),
     }
 }
 

@@ -41,6 +41,38 @@ struct Cli {
     command: Option<Command>,
 }
 
+#[derive(clap::Args)]
+struct UpgradeArgs {
+    /// Installed app name or id, optionally pinned to a tag with @version
+    spec: String,
+    /// Switch to this Git branch and track it on future upgrades (excludes @version)
+    #[arg(long)]
+    branch: Option<String>,
+    /// Pull once and rebuild only this Compose service (repeat for more services)
+    #[arg(long, value_name = "SERVICE")]
+    service: Vec<String>,
+    /// Update Git sources without rebuilding or restarting containers
+    #[arg(long, conflicts_with = "service")]
+    pull_only: bool,
+}
+
+impl UpgradeArgs {
+    fn plan(self) -> anyhow::Result<(String, pkg::UpgradeRef, pkg::UpgradeMode)> {
+        if self.branch.is_some() && self.spec.contains('@') {
+            anyhow::bail!(t(Msg::UpgradeBranchWithVersion));
+        }
+        let target = self.branch.map(pkg::UpgradeRef::Branch).unwrap_or_default();
+        let mode = if self.pull_only {
+            pkg::UpgradeMode::PullOnly
+        } else if self.service.is_empty() {
+            pkg::UpgradeMode::Full
+        } else {
+            pkg::UpgradeMode::Services(self.service)
+        };
+        Ok((self.spec, target, mode))
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Run the daemon in the foreground (used by the systemd service)
@@ -169,7 +201,7 @@ enum Command {
     /// Attach to an app's console: live output + stdin (Docker apps)
     Attach { id: String },
     /// Upgrade an app to a new version: <name> (latest) or <name>@<version>
-    Upgrade { spec: String },
+    Upgrade(UpgradeArgs),
     /// Rebuild an app without changing its version: pull or build its images
     /// afresh and recreate its containers (same as `asc app rebuild`)
     Rebuild {
@@ -679,7 +711,7 @@ enum AppAction {
     /// Attach to the app's console (same as top-level `asc attach`)
     Attach { id: String },
     /// Upgrade the app to a new version (same as top-level `asc upgrade`)
-    Upgrade { spec: String },
+    Upgrade(UpgradeArgs),
     /// Rebuild the app without changing its version: pull or build its
     /// images afresh and recreate its containers (same as top-level
     /// `asc rebuild`)
@@ -1045,7 +1077,7 @@ fn run() -> anyhow::Result<()> {
             &config,
         ),
         Command::Attach { id } => attach_anywhere(&id, &config),
-        Command::Upgrade { spec } => upgrade_cmd(&spec, &config),
+        Command::Upgrade(args) => upgrade_cmd(args, &config),
         Command::Rebuild {
             app,
             service,
@@ -2551,35 +2583,41 @@ fn offer_auth_setup(err: &anyhow::Error) -> bool {
 /// app installed into the system tree is upgradable without sudo. Auth setup for a private repository is offered on that path
 /// too: the daemon resolves credentials against the calling user's
 /// store, so the prompt's answer applies to its retry.
-fn upgrade_cmd(spec: &str, config: &Config) -> anyhow::Result<()> {
-    if let Some(daemon) = daemon_backend(config)? {
+fn upgrade_cmd(args: UpgradeArgs, config: &Config) -> anyhow::Result<()> {
+    let (spec, target, mode) = args.plan()?;
+    let outcome = if let Some(daemon) = daemon_backend(config)? {
         let (reference, version) = match spec.split_once('@') {
             Some((reference, version)) => (reference, Some(version)),
-            None => (spec, None),
+            None => (spec.as_str(), None),
         };
-        let outcome = loop {
-            match with_spinner(|| daemon.upgrade(reference, version)) {
+        loop {
+            let run = || match (&target, &mode) {
+                (pkg::UpgradeRef::Spec, pkg::UpgradeMode::Full) => {
+                    daemon.upgrade(reference, version)
+                }
+                _ => daemon.upgrade_scoped(reference, version, &target, &mode),
+            };
+            match with_spinner(run) {
                 Ok(outcome) => break outcome,
                 Err(err) if offer_auth_setup(&err) => continue,
                 Err(err) => return Err(err),
             }
-        };
-        print_upgrade_outcome(&outcome);
-        return Ok(());
-    }
-
-    let ctx = UserContext::current();
-    let outcome = match pkg::upgrade(config, &ctx, spec, None) {
-        Ok(outcome) => outcome,
-        // Private repository: offer to set up auth right here, then retry.
-        Err(err) if offer_auth_setup(&err) => pkg::upgrade(config, &ctx, spec, None)?,
-        Err(err) => return Err(err),
+        }
+    } else {
+        let ctx = UserContext::current();
+        let run = || pkg::upgrade_scoped(config, &ctx, &spec, &target, &mode, None);
+        match run() {
+            Ok(outcome) => outcome,
+            // A private repository may need credentials before the same request can succeed.
+            Err(err) if offer_auth_setup(&err) => run()?,
+            Err(err) => return Err(err),
+        }
     };
-    print_upgrade_outcome(&outcome);
+    print_upgrade_outcome(&outcome, &mode);
     Ok(())
 }
 
-fn print_upgrade_outcome(outcome: &pkg::UpgradeOutcome) {
+fn print_upgrade_outcome(outcome: &pkg::UpgradeOutcome, mode: &pkg::UpgradeMode) {
     match outcome {
         pkg::UpgradeOutcome::Upgraded {
             id,
@@ -2588,10 +2626,15 @@ fn print_upgrade_outcome(outcome: &pkg::UpgradeOutcome) {
             from_commit,
             to_commit,
         } => {
-            println!(
-                "{}",
-                tf3(Msg::PkgUpgraded, id, from.as_deref().unwrap_or("-"), to)
-            );
+            let msg = match mode {
+                pkg::UpgradeMode::PullOnly => Msg::UpgradePulled,
+                pkg::UpgradeMode::Services(names) => {
+                    println!("{}", tf2(Msg::UpgradeServices, id, names.join(", ")));
+                    Msg::PkgUpgraded
+                }
+                pkg::UpgradeMode::Full => Msg::PkgUpgraded,
+            };
+            println!("{}", tf3(msg, id, from.as_deref().unwrap_or("-"), to));
             // The repository commits behind those versions, shortened
             // the way git does. Printed whenever at least one of them could be
             // read — a version says which tag, the commit says which code.
@@ -3029,7 +3072,7 @@ fn app_cmd_local(action: AppAction, config: &Config) -> anyhow::Result<()> {
             config,
         )?,
         AppAction::Attach { id } => attach_cmd(&id, config)?,
-        AppAction::Upgrade { spec } => upgrade_cmd(&spec, config)?,
+        AppAction::Upgrade(args) => upgrade_cmd(args, config)?,
         AppAction::Rebuild {
             app,
             service,
@@ -6625,6 +6668,56 @@ mod tests {
         assert_eq!(method_choice(&detected(AscManifest, "asc.yaml")), None);
         assert_eq!(method_choice(&detected(AscStack, "asc.stack.yaml")), None);
         assert_eq!(method_choice(&compose), Some(DockerCompose));
+    }
+
+    #[test]
+    fn both_upgrade_commands_accept_the_same_options() {
+        for command in [vec!["asc", "upgrade"], vec!["asc", "app", "upgrade"]] {
+            let parse = |args: &[&str]| {
+                let cli = Cli::try_parse_from(command.iter().chain(args).copied()).unwrap();
+                match cli.command {
+                    Some(
+                        Command::Upgrade(args)
+                        | Command::App {
+                            action: AppAction::Upgrade(args),
+                        },
+                    ) => args.plan(),
+                    _ => panic!("expected an upgrade"),
+                }
+            };
+            let (spec, target, mode) = parse(&["demo@v1"]).unwrap();
+            assert_eq!(spec, "demo@v1");
+            assert_eq!(target, pkg::UpgradeRef::Spec);
+            assert_eq!(mode, pkg::UpgradeMode::Full);
+            let (_, target, mode) = parse(&[
+                "demo",
+                "--branch",
+                "develop",
+                "--service",
+                "frontend",
+                "--service",
+                "backend",
+            ])
+            .unwrap();
+            assert_eq!(target, pkg::UpgradeRef::Branch("develop".into()));
+            assert_eq!(
+                mode,
+                pkg::UpgradeMode::Services(vec!["frontend".into(), "backend".into()])
+            );
+            let (_, target, mode) = parse(&["demo", "--pull-only", "--branch", "develop"]).unwrap();
+            assert_eq!(target, pkg::UpgradeRef::Branch("develop".into()));
+            assert_eq!(mode, pkg::UpgradeMode::PullOnly);
+            assert!(parse(&["demo@v1", "--branch", "develop"]).is_err());
+            assert!(
+                Cli::try_parse_from(command.iter().copied().chain([
+                    "demo",
+                    "--pull-only",
+                    "--service",
+                    "frontend"
+                ]))
+                .is_err()
+            );
+        }
     }
 
     #[test]

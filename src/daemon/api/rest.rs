@@ -64,6 +64,7 @@ pub fn router(state: Arc<ApiState>) -> Router {
         .route("/v1/apps/{id}/repull", post(repull_app))
         .route("/v1/apps/{id}/ports", get(app_ports))
         .route("/v1/apps/{id}/upgrade", post(upgrade_app))
+        .route("/v1/apps/{id}/upgrade-scoped", post(upgrade_app_scoped))
         // Rebuild without changing the version; the streamed sibling is
         // gRPC-only, like UpgradeAppStream.
         .route("/v1/apps/{id}/rebuild", post(rebuild_app))
@@ -1330,7 +1331,8 @@ async fn stats(
     .into_response())
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UpgradeBody {
     /// Target version (a git tag of the package repository); absent — the
     /// newest tag, or the tracked branch for a direct repository install.
@@ -1346,6 +1348,86 @@ struct UpgradeBody {
     tag: Option<String>,
 }
 
+impl UpgradeBody {
+    fn resolve(self, id: String) -> Result<(String, pkg::UpgradeRef), ApiError> {
+        use crate::daemon::exec::invalid;
+
+        let (spec, target) = match (self.version, self.branch, self.tag) {
+            (None, None, None) => (id, pkg::UpgradeRef::Spec),
+            (Some(version), None, None) if !version.trim().is_empty() => {
+                (format!("{id}@{version}"), pkg::UpgradeRef::Spec)
+            }
+            (None, Some(branch), None) if !branch.trim().is_empty() => {
+                (id, pkg::UpgradeRef::Branch(branch))
+            }
+            (None, None, Some(tag)) if !tag.trim().is_empty() => (id, pkg::UpgradeRef::Tag(tag)),
+            _ => return Err(invalid("give at most one nonempty version, branch or tag").into()),
+        };
+        Ok((spec, target))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ScopedMode {
+    Full,
+    Services,
+    PullOnly,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScopedUpgradeBody {
+    mode: ScopedMode,
+    services: Option<Vec<String>>,
+    version: Option<String>,
+    branch: Option<String>,
+    tag: Option<String>,
+}
+
+/// A separate endpoint makes every older daemon reject the request before
+/// running anything. A missing or empty service selection must never widen it.
+async fn upgrade_app_scoped(
+    State(state): State<Arc<ApiState>>,
+    Extension(ctx): Extension<UserContext>,
+    Path(id): Path<String>,
+    body: Result<Json<ScopedUpgradeBody>, axum::extract::rejection::JsonRejection>,
+) -> Result<Response, ApiError> {
+    use crate::daemon::exec::invalid;
+    use crate::daemon::i18n::{Msg, t, tf};
+
+    let Json(body) = body.map_err(invalid)?;
+    let mode = match (body.mode, body.services) {
+        (ScopedMode::Full, None) => pkg::UpgradeMode::Full,
+        (ScopedMode::PullOnly, None) => pkg::UpgradeMode::PullOnly,
+        (ScopedMode::PullOnly, Some(_)) => {
+            return Err(invalid(t(Msg::UpgradeServiceWithPullOnly)).into());
+        }
+        (ScopedMode::Services, Some(names)) if !names.is_empty() => {
+            if let Some(name) = names
+                .iter()
+                .find(|name| name.trim().is_empty() || name.starts_with('-'))
+            {
+                return Err(invalid(tf(Msg::UpgradeInvalidService, name)).into());
+            }
+            pkg::UpgradeMode::Services(names)
+        }
+        _ => {
+            return Err(
+                invalid("services must be a nonempty list provided only in services mode").into(),
+            );
+        }
+    };
+    let (spec, target) = UpgradeBody {
+        version: body.version,
+        branch: body.branch,
+        tag: body.tag,
+    }
+    .resolve(id)?;
+    let outcome = state.upgrade_scoped(ctx, spec, target, mode).await?;
+    Ok(upgrade_response(outcome))
+}
+
 /// Upgrade one app. The app must be stopped — a docker compose app
 /// excepted, which is upgraded in place while it runs; the caller must own
 /// it. Cloning uses the daemon's git credentials.
@@ -1353,22 +1435,22 @@ async fn upgrade_app(
     State(state): State<Arc<ApiState>>,
     Extension(ctx): Extension<UserContext>,
     Path(id): Path<String>,
-    body: Option<Json<UpgradeBody>>,
+    body: axum::body::Bytes,
 ) -> Result<Response, ApiError> {
-    let body = body.map(|Json(body)| body);
-    let target = match body.as_ref().map(|b| (b.branch.clone(), b.tag.clone())) {
-        Some((Some(_), Some(_))) => {
-            return Err(anyhow::anyhow!("give either a branch or a tag, not both").into());
-        }
-        Some((Some(branch), None)) => crate::daemon::pkg::UpgradeRef::Branch(branch),
-        Some((None, Some(tag))) => crate::daemon::pkg::UpgradeRef::Tag(tag),
-        _ => crate::daemon::pkg::UpgradeRef::Spec,
+    // An absent body still requests a normal upgrade. A nonempty body must
+    // parse even when the caller forgot Content-Type: application/json.
+    let body = if body.is_empty() {
+        UpgradeBody::default()
+    } else {
+        serde_json::from_slice::<UpgradeBody>(&body).map_err(crate::daemon::exec::invalid)?
     };
-    let spec = match body.and_then(|body| body.version) {
-        Some(version) => format!("{id}@{version}"),
-        None => id,
-    };
-    let json = match state.upgrade(ctx, spec, target).await? {
+    let (spec, target) = body.resolve(id)?;
+    let outcome = state.upgrade(ctx, spec, target).await?;
+    Ok(upgrade_response(outcome))
+}
+
+fn upgrade_response(outcome: pkg::UpgradeOutcome) -> Response {
+    let json = match outcome {
         // The commits are full shas; abbreviating them is the
         // caller's choice.
         crate::daemon::pkg::UpgradeOutcome::Upgraded {
@@ -1391,7 +1473,7 @@ async fn upgrade_app(
             "version": version,
         }),
     };
-    Ok(Json(json).into_response())
+    Json(json).into_response()
 }
 
 #[derive(Deserialize, Default)]

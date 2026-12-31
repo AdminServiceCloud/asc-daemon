@@ -588,6 +588,19 @@ mod tests {
     }
 
     #[test]
+    fn both_upgrade_commands_complete_scoped_options() {
+        for command in ["asc upgrade", "asc app upgrade"] {
+            let flags = values(&format!("{command} demo --"));
+            for option in ["--service", "--pull-only", "--branch"] {
+                assert!(
+                    flags.iter().any(|flag| flag == option),
+                    "{command} {option}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn rebuild_is_a_command_and_an_app_action() {
         assert!(values("asc ").contains(&"rebuild".to_string()));
         assert!(values("asc app ").contains(&"rebuild".to_string()));

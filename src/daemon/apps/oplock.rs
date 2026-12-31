@@ -25,7 +25,17 @@ pub const LOCK_FILE: &str = "op.lock";
 /// A held operation lock; dropping it (or the process ending) releases it.
 #[derive(Debug)]
 pub struct OpLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for OpLock {
+    fn drop(&mut self) {
+        // A child between fork and exec can briefly share this open file
+        // description. Explicitly unlock it before closing our descriptor
+        // so the next operation does not have to wait for the child.
+        // SAFETY: the guard still owns the open descriptor.
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 /// Take the operation lock of the app in `app_dir`, or fail with a
@@ -60,7 +70,7 @@ pub fn acquire(app_dir: &Path, app: &str) -> Result<OpLock> {
         }
         return Err(err).with_context(|| format!("cannot lock {}", path.display()));
     }
-    Ok(OpLock { _file: file })
+    Ok(OpLock { file })
 }
 
 #[cfg(test)]
@@ -82,6 +92,20 @@ mod tests {
         drop(first);
         acquire(dir.path(), "demo").unwrap();
         assert!(dir.path().join(".asc").join(LOCK_FILE).exists());
+    }
+
+    #[test]
+    fn dropping_the_guard_unlocks_even_with_an_inherited_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = acquire(dir.path(), "demo").unwrap();
+        let inherited = guard.file.try_clone().unwrap();
+        assert!(acquire(dir.path(), "demo").is_err());
+        drop(guard);
+        let next = acquire(dir.path(), "demo").unwrap();
+        drop(inherited);
+        assert!(acquire(dir.path(), "demo").is_err());
+        drop(next);
+        acquire(dir.path(), "demo").unwrap();
     }
 
     #[test]

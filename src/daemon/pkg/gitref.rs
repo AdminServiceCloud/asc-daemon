@@ -216,6 +216,16 @@ fn local_git_output(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+/// A tag-only checkout has a detached HEAD, even when its spelling
+/// matches the name passed to git clone --branch.
+pub(super) fn verify_branch(repo: &Path, branch: &str) -> Result<()> {
+    let head = local_git_output(repo, &["symbolic-ref", "HEAD"])?;
+    if String::from_utf8_lossy(&head).trim_end() != format!("refs/heads/{branch}") {
+        bail!("git did not check out branch '{branch}'");
+    }
+    Ok(())
+}
+
 /// What an in-place fetch asks the remote for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FetchRef {

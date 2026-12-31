@@ -33,6 +33,7 @@ use tracing::{info, warn};
 
 use super::dockerfile;
 use super::gitref::{head_commit, ls_remote, short_commit};
+use super::install::git_clone;
 use super::install::{
     RemoveOnDrop, VersionSpec, clone_repository, enforce_install_policy, load_quota,
     locate_manifest, parse_spec, provision,
@@ -40,11 +41,13 @@ use super::install::{
 use super::manifest::Manifest;
 use super::registry::RegistryClient;
 use super::settings::{SettingValues, SettingsFile};
+use crate::daemon::apps::layout;
 use crate::daemon::apps::meta::{AppMeta, InstallMethod as StoredInstallMethod, Runtime};
 use crate::daemon::apps::{AppManager, RuntimeState, UserContext};
 use crate::daemon::config::Config;
 use crate::daemon::docker;
-use crate::daemon::i18n::{Msg, tf2};
+use crate::daemon::exec;
+use crate::daemon::i18n::{Msg, t, tf, tf2};
 use crate::daemon::progress::InstallReporter;
 
 #[derive(Debug)]
@@ -67,6 +70,40 @@ pub enum UpgradeOutcome {
     },
 }
 
+/// Which parts of the installation to apply after resolving the Git ref.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum UpgradeMode {
+    #[default]
+    Full,
+    PullOnly,
+    Services(Vec<String>),
+}
+
+/// Source updates can move HEAD without applying it to every container.
+/// Keep this outside the checkout so it survives a daemon restart or swap.
+pub(super) fn pending(app_dir: &Path) -> std::path::PathBuf {
+    layout::state_dir(app_dir).join("upgrade-pending")
+}
+
+pub(super) fn mark_pending(app_dir: &Path) -> Result<()> {
+    layout::ensure_state_dir(app_dir)?;
+    let path = pending(app_dir);
+    if let Err(err) = fs::File::create_new(&path)
+        && err.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(err).with_context(|| format!("cannot create {}", path.display()));
+    }
+    Ok(())
+}
+
+pub(super) fn clear_pending(app_dir: &Path) {
+    if let Err(err) = fs::remove_file(pending(app_dir))
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        warn!(app_dir = %app_dir.display(), error = %err, "cannot clear pending upgrade");
+    }
+}
+
 /// What an upgrade moves the app to.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum UpgradeRef {
@@ -83,13 +120,21 @@ pub enum UpgradeRef {
 }
 
 impl UpgradeRef {
-    /// The explicit ref, rejected when it could not name a git ref at all.
+    /// Reject invalid refs before a branch name reaches clone or fetch.
     fn name(&self) -> Result<Option<&str>> {
         let name = match self {
             Self::Spec => return Ok(None),
             Self::Branch(name) | Self::Tag(name) => name.as_str(),
         };
         if name.is_empty()
+            || matches!(self, Self::Branch(_))
+                && (name.ends_with('.')
+                    || name.contains("..")
+                    || name.contains("@{")
+                    || name.contains(['~', '^', ':', '?', '*', '[', '\\'])
+                    || name.split('/').any(|part| {
+                        part.is_empty() || part.starts_with('.') || part.ends_with(".lock")
+                    }))
             || name.starts_with('-')
             || name.chars().any(|c| c.is_whitespace() || c.is_control())
         {
@@ -123,50 +168,87 @@ pub fn upgrade_to(
     target: &UpgradeRef,
     report: Option<&dyn InstallReporter>,
 ) -> Result<UpgradeOutcome> {
+    upgrade_scoped(config, ctx, spec, target, &UpgradeMode::Full, report)
+}
+
+/// Resolve the requested source and apply it under one operation lock.
+pub fn upgrade_scoped(
+    config: &Config,
+    ctx: &UserContext,
+    spec: &str,
+    target: &UpgradeRef,
+    mode: &UpgradeMode,
+    report: Option<&dyn InstallReporter>,
+) -> Result<UpgradeOutcome> {
     let (reference, requested_version) = parse_spec(spec);
     let explicit_ref = target.name()?;
     if explicit_ref.is_some() && matches!(requested_version, VersionSpec::Exact(_)) {
         bail!("give either a branch/tag or an @version, not both");
     }
     let manager = AppManager::new(config);
-    let meta = manager.get_authorized(ctx, reference)?;
-    let app_dir = manager.store().app_dir(&meta.id)?;
-    let _lock = crate::daemon::apps::oplock::acquire(&app_dir, &meta.id)?;
-    upgrade_locked(
-        config,
+    let id = manager.get_authorized(ctx, reference)?.id;
+    let app_dir = manager.store().app_dir(&id)?;
+    let _lock = crate::daemon::apps::oplock::acquire(&app_dir, &id)?;
+    // A previous operation may have changed the tracked ref while we waited.
+    let meta = manager.get_authorized(ctx, &id)?;
+    if let UpgradeMode::Services(names) = mode {
+        if !matches!(meta.runtime, Runtime::Compose { .. }) {
+            return Err(exec::invalid(t(Msg::UpgradeServiceComposeOnly)));
+        }
+        if names.is_empty() {
+            return Err(exec::invalid(tf(Msg::UpgradeInvalidService, "")));
+        }
+        for name in names {
+            if name.trim().is_empty() || name.starts_with('-') || name.chars().any(char::is_control)
+            {
+                return Err(exec::invalid(tf(Msg::UpgradeInvalidService, name)));
+            }
+        }
+    }
+    if *mode == UpgradeMode::PullOnly
+        && !meta
+            .source
+            .as_deref()
+            .is_some_and(|s| s.starts_with("git:"))
+    {
+        return Err(exec::invalid(t(Msg::UpgradePullGitOnly)));
+    }
+    let request = UpgradeRequest {
         ctx,
-        &manager,
-        meta,
+        requested_version,
+        target,
+        mode,
+        report,
+    };
+    upgrade_locked(config, &manager, meta, request)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct UpgradeRequest<'a> {
+    pub(super) ctx: &'a UserContext,
+    pub(super) requested_version: VersionSpec<'a>,
+    pub(super) target: &'a UpgradeRef,
+    pub(super) mode: &'a UpgradeMode,
+    pub(super) report: Option<&'a dyn InstallReporter>,
+}
+
+/// Upgrade while already holding the app's operation lock.
+pub(super) fn upgrade_locked(
+    config: &Config,
+    manager: &AppManager,
+    meta: AppMeta,
+    request: UpgradeRequest<'_>,
+) -> Result<UpgradeOutcome> {
+    if matches!(meta.runtime, Runtime::Compose { .. }) || *request.mode == UpgradeMode::PullOnly {
+        return super::compose_update::upgrade(config, manager, meta, request);
+    }
+    let UpgradeRequest {
+        ctx,
         requested_version,
         target,
         report,
-    )
-}
-
-/// [`upgrade_to`] for a caller that already holds the app's operation lock
-/// (a rebuild that pulls its source first).
-pub(super) fn upgrade_locked(
-    config: &Config,
-    ctx: &UserContext,
-    manager: &AppManager,
-    meta: AppMeta,
-    requested_version: VersionSpec<'_>,
-    target: &UpgradeRef,
-    report: Option<&dyn InstallReporter>,
-) -> Result<UpgradeOutcome> {
-    // A compose app is upgraded in place, while it runs: its downtime is
-    // the recreate alone, so there is no "stop it first" for it.
-    if matches!(meta.runtime, Runtime::Compose { .. }) {
-        return super::compose_update::upgrade(
-            config,
-            ctx,
-            manager,
-            meta,
-            requested_version,
-            target,
-            report,
-        );
-    }
+        ..
+    } = request;
     // The canonical id: the caller's reference may have been the app's
     // custom name.
     let id = meta.id.clone();
@@ -227,7 +309,10 @@ pub(super) fn upgrade_locked(
         ctx,
     )?;
     let moving_ref = checkout.is_none() || tracks_branch;
-    if let Some(current) = already_at_tag(&meta, checkout.as_deref(), moving_ref) {
+    let store = manager.store();
+    let app_dir = store.app_dir(&id)?;
+    let needs_apply = pending(&app_dir).try_exists()?;
+    if !needs_apply && let Some(current) = already_at_tag(&meta, checkout.as_deref(), moving_ref) {
         record_tracking(manager, &meta, target)?;
         return Ok(UpgradeOutcome::UpToDate {
             id,
@@ -235,8 +320,6 @@ pub(super) fn upgrade_locked(
         });
     }
 
-    let store = manager.store();
-    let app_dir = store.app_dir(&id)?;
     let repo_dir = app_dir.join("repository");
     let new_dir = app_dir.join("repository.new");
     let old_dir = app_dir.join("repository.old");
@@ -248,7 +331,15 @@ pub(super) fn upgrade_locked(
         path: new_dir.clone(),
         armed: true,
     };
-    let cloned_ref = clone_repository(&git_url, checkout.as_deref(), &new_dir, ctx, report)?;
+    let cloned_ref = if let UpgradeRef::Branch(branch) = target {
+        // git clone --branch also accepts a tag. An explicit branch must
+        // produce a local branch of exactly that name, even on a tag collision.
+        git_clone(&git_url, Some(branch), &new_dir, ctx, report)?;
+        super::gitref::verify_branch(&new_dir, branch)?;
+        Some(branch.clone())
+    } else {
+        clone_repository(&git_url, checkout.as_deref(), &new_dir, ctx, report)?
+    };
     // Both commits are read before the swap, while `repo_dir` still holds the
     // installed version: they are reported to the caller and decide
     // whether a moving ref has moved at all.
@@ -258,8 +349,10 @@ pub(super) fn upgrade_locked(
     // fetched: the same commit as the installed repository means there is
     // nothing to upgrade to. The clone is dropped by `cleanup`.
     if moving_ref
+        && !needs_apply
         && let (Some(installed), Some(fetched)) = (&from_commit, &to_commit)
         && installed == fetched
+        && (!matches!(target, UpgradeRef::Branch(_)) || meta.branch == checkout)
     {
         record_tracking(manager, &meta, target)?;
         return Ok(UpgradeOutcome::UpToDate {
@@ -271,30 +364,8 @@ pub(super) fn upgrade_locked(
         });
     }
     let (new_manifest_dir, _) = locate_manifest(&new_dir, entry_path, stack_app)?;
-    // A Dockerfile install re-detects its Dockerfile in the freshly
-    // cloned version rather than trusting the old path blindly — the file
-    // may have moved or been renamed between versions, same as a repository
-    // that changed between inspect and install.
-    let (manifest, settings, new_install_method) = match &meta.install_method {
-        Some(StoredInstallMethod::Dockerfile { .. }) => {
-            let dockerfile_rel = dockerfile::find(&new_manifest_dir)?;
-            let (manifest, settings) =
-                dockerfile::synthesize(&new_manifest_dir, &id, &dockerfile_rel)?;
-            (
-                manifest,
-                settings,
-                Some(StoredInstallMethod::Dockerfile {
-                    dockerfile: dockerfile_rel,
-                }),
-            )
-        }
-        None => {
-            let manifest = Manifest::load(&new_manifest_dir)?;
-            let settings = SettingsFile::load_for(&new_manifest_dir, &manifest)?;
-            (manifest, settings, None)
-        }
-    };
-    enforce_install_policy(config, ctx, &manifest, &id)?;
+    let (manifest, settings, new_install_method) =
+        validate_source(config, ctx, &meta, &new_manifest_dir)?;
     let quota = load_quota(
         settings.as_ref(),
         &crate::daemon::apps::layout::settings_dir(&app_dir),
@@ -388,6 +459,7 @@ pub(super) fn upgrade_locked(
     meta.quota = quota;
     meta.runtime = runtime;
     store.save(&meta)?;
+    clear_pending(&app_dir);
     info!(
         app = %id,
         from = %from.as_deref().unwrap_or("-"),
@@ -403,6 +475,39 @@ pub(super) fn upgrade_locked(
         from_commit,
         to_commit,
     })
+}
+
+pub(super) fn validate_source(
+    config: &Config,
+    ctx: &UserContext,
+    meta: &AppMeta,
+    manifest_dir: &Path,
+) -> Result<(Manifest, Option<SettingsFile>, Option<StoredInstallMethod>)> {
+    let id = meta.id.as_str();
+    // A Dockerfile install re-detects its Dockerfile in the freshly
+    // cloned version rather than trusting the old path blindly — the file
+    // may have moved or been renamed between versions, same as a repository
+    // that changed between inspect and install.
+    let (manifest, settings, new_install_method) = match &meta.install_method {
+        Some(StoredInstallMethod::Dockerfile { .. }) => {
+            let dockerfile_rel = dockerfile::find(manifest_dir)?;
+            let (manifest, settings) = dockerfile::synthesize(manifest_dir, id, &dockerfile_rel)?;
+            (
+                manifest,
+                settings,
+                Some(StoredInstallMethod::Dockerfile {
+                    dockerfile: dockerfile_rel,
+                }),
+            )
+        }
+        None => {
+            let manifest = Manifest::load(manifest_dir)?;
+            let settings = SettingsFile::load_for(manifest_dir, &manifest)?;
+            (manifest, settings, None)
+        }
+    };
+    enforce_install_policy(config, ctx, &manifest, id)?;
+    Ok((manifest, settings, new_install_method))
 }
 
 /// Where an upgrade goes, before anything is fetched.
@@ -564,5 +669,34 @@ fn rollback(
     });
     if let Err(err) = restore {
         warn!(app = id, error = %format!("{err:#}"), "rollback: cannot re-provision the previous version");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_branches_reject_refspecs_and_invalid_components() {
+        for name in [
+            "",
+            "-dry-run",
+            "foo..bar",
+            "main:other",
+            "x//y",
+            ".hidden",
+            "a/.x",
+            "foo.lock",
+            "foo/",
+            "a@{b",
+            "foo*",
+            "a?",
+            "a b",
+            "a^b",
+        ] {
+            assert!(UpgradeRef::Branch(name.into()).name().is_err(), "{name}");
+        }
+        let branch = UpgradeRef::Branch("feature/web-2.0".into());
+        assert_eq!(branch.name().unwrap(), Some("feature/web-2.0"));
     }
 }

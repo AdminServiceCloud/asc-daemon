@@ -39,10 +39,11 @@ use tracing::{info, warn};
 
 use super::compose as pkg_compose;
 use super::gitref::{self, FetchRef, head_commit, short_commit};
-use super::install::{GitRemote, VersionSpec};
+use super::install::{GitRemote, locate_manifest};
 use super::rebuild::RebuildOutcome;
 use super::upgrade::{
-    UpgradeOutcome, UpgradeRef, already_at_tag, record_tracking, resolve_target, tracked_branch,
+    UpgradeMode, UpgradeOutcome, UpgradeRequest, already_at_tag, clear_pending, mark_pending,
+    pending, record_tracking, resolve_target, tracked_branch, validate_source,
 };
 use crate::daemon::apps::compose::{ORPHANED_OVERRIDE_FILE, override_path, project_of};
 use crate::daemon::apps::compose_override::{self, OverrideFile};
@@ -51,6 +52,8 @@ use crate::daemon::apps::{AppManager, UserContext, layout};
 use crate::daemon::compose::{self, ComposeProject};
 use crate::daemon::config::Config;
 use crate::daemon::docker;
+use crate::daemon::exec;
+use crate::daemon::i18n::{Msg, tf2};
 use crate::daemon::progress::{self, InstallReporter, Uncancellable};
 
 /// Directory under `.asc/` that keeps what an update had to overwrite.
@@ -58,49 +61,54 @@ const BACKUPS_DIR: &str = "backups";
 
 /// What [`refresh`] did.
 #[derive(Debug, Clone)]
-pub(super) struct Refreshed {
+struct Refreshed {
     /// Commit before and after; equal when nothing was fetched or the ref
     /// had not moved.
-    pub(super) from_commit: Option<String>,
-    pub(super) to_commit: Option<String>,
-    /// The ref name the fetch matched (the tag spelling that existed).
-    pub(super) fetched: Option<String>,
+    from_commit: Option<String>,
+    to_commit: Option<String>,
+    /// The version recorded after a successful upgrade.
+    fetched: Option<String>,
     /// Every service of the project after the update.
-    pub(super) services: Vec<String>,
-    /// The stack was (and still is) running.
-    pub(super) running: bool,
-    /// `true` when the fetched commit was the installed one and the caller
-    /// asked to stop there: nothing was changed at all.
-    pub(super) unchanged: bool,
+    services: Vec<String>,
+    /// Running state of the affected containers, when queried.
+    running: bool,
+    /// No source or tracking change and no work to apply.
+    unchanged: bool,
 }
 
-/// What to fetch before rebuilding, and whether an unchanged commit ends
-/// the run early.
-pub(super) struct Fetch {
-    pub(super) remote: GitRemote,
-    pub(super) target: FetchRef,
-    /// Stop with [`Refreshed::unchanged`] when the fetched commit is the
-    /// installed one.
-    pub(super) stop_if_unchanged: bool,
+/// Source for an in-place upgrade or rebuild.
+struct Fetch<'a> {
+    remote: GitRemote,
+    target: FetchRef,
+    /// A rebuild retains the installed branch and version.
+    upgrade: Option<UpgradeRequest<'a>>,
 }
 
-/// `asc upgrade` of a compose app: resolve the ref exactly as for any other
+/// In-place upgrade of a Compose app or source-only Git install: resolve the ref exactly as for any other
 /// runtime ([`resolve_target`]), then [`refresh`] in place. The caller holds
 /// the operation lock.
 pub(super) fn upgrade(
     config: &Config,
-    ctx: &UserContext,
     manager: &AppManager,
     meta: AppMeta,
-    requested_version: VersionSpec<'_>,
-    target: &UpgradeRef,
-    report: Option<&dyn InstallReporter>,
+    request: UpgradeRequest<'_>,
 ) -> Result<UpgradeOutcome> {
+    let UpgradeRequest {
+        ctx,
+        requested_version,
+        target,
+        mode,
+        report,
+    } = request;
     let id = meta.id.clone();
     let git_url = git_source(&meta)?;
     let resolved = resolve_target(&meta, target, requested_version, &git_url, true, ctx)?;
     let moving_ref = resolved.checkout.is_none() || resolved.tracks_branch;
-    if let Some(current) = already_at_tag(&meta, resolved.checkout.as_deref(), moving_ref) {
+    let app_dir = manager.store().app_dir(&id)?;
+    if *mode == UpgradeMode::Full
+        && !pending(&app_dir).try_exists()?
+        && let Some(current) = already_at_tag(&meta, resolved.checkout.as_deref(), moving_ref)
+    {
         record_tracking(manager, &meta, target)?;
         return Ok(UpgradeOutcome::UpToDate {
             id,
@@ -112,26 +120,14 @@ pub(super) fn upgrade(
         (Some(branch), true) => FetchRef::Branch(branch.clone()),
         (Some(tag), false) => FetchRef::Tag(tag.clone()),
     };
-    let new_branch = tracked_branch(&meta, target);
-    // A switch of ref (a branch to a tag at the very same commit) is still
-    // an upgrade: the app is rebuilt and starts reporting the new ref.
     let fetch = Fetch {
         remote: GitRemote::resolve(&git_url, ctx),
         target: fetch_ref,
-        stop_if_unchanged: true,
+        upgrade: Some(request),
     };
-    let app_dir = manager.store().app_dir(&id)?;
     let outcome = refresh(config, &meta, &app_dir, Some(fetch), "upgrade", report)?;
 
-    // The version an app reports is the ref it follows: the tag that was
-    // fetched or the branch; nothing for the HEAD of an untagged repository.
-    let new_version = match &resolved.checkout {
-        Some(_) => outcome.fetched.clone(),
-        None => None,
-    };
-    let ref_changed = new_version != meta.version || new_branch != meta.branch;
-    if outcome.unchanged && !ref_changed {
-        record_tracking(manager, &meta, target)?;
+    if outcome.unchanged {
         return Ok(UpgradeOutcome::UpToDate {
             id,
             version: meta.version.clone().unwrap_or_else(|| {
@@ -143,18 +139,7 @@ pub(super) fn upgrade(
             }),
         });
     }
-    let outcome = if outcome.unchanged {
-        // The same commit under another name: the app is rebuilt from what
-        // it already has checked out and starts reporting the new ref.
-        refresh(config, &meta, &app_dir, None, "upgrade", report)?
-    } else {
-        outcome
-    };
-    save(manager, &id, |saved| {
-        saved.version = new_version.clone();
-        saved.branch = new_branch.clone();
-    })?;
-    let to = new_version.clone().unwrap_or_else(|| {
+    let to = outcome.fetched.unwrap_or_else(|| {
         outcome
             .to_commit
             .as_deref()
@@ -169,7 +154,7 @@ pub(super) fn upgrade(
         to_commit = %outcome.to_commit.as_deref().unwrap_or("-"),
         services = %outcome.services.join(","),
         running = outcome.running,
-        "compose app upgraded"
+        mode = ?mode, "app source updated"
     );
     Ok(UpgradeOutcome::Upgraded {
         id,
@@ -199,7 +184,7 @@ pub(super) fn rebuild(
         Some(Fetch {
             remote: GitRemote::resolve(&git_source(&meta)?, ctx),
             target: current_ref(&meta),
-            stop_if_unchanged: false,
+            upgrade: None,
         })
     } else {
         None
@@ -328,20 +313,12 @@ pub(super) fn git_source(meta: &AppMeta) -> Result<String> {
         .ok_or_else(|| anyhow!("app '{}' has no git source to fetch from", meta.id))
 }
 
-/// Reload the app's meta, apply `change` and save it: the run may have
-/// taken minutes, and fields it does not own (a rename) must not be
-/// clobbered with what was loaded at its start.
-pub(super) fn save(
-    manager: &AppManager,
-    id: &str,
-    change: impl FnOnce(&mut AppMeta),
-) -> Result<()> {
-    let mut meta = manager
+/// Preserve unrelated metadata changed while Git or Docker was running.
+fn latest(manager: &AppManager, id: &str) -> Result<AppMeta> {
+    manager
         .store()
         .get(id)?
-        .ok_or_else(|| anyhow!("app '{id}' disappeared during the update"))?;
-    change(&mut meta);
-    manager.store().save(&meta)
+        .ok_or_else(|| anyhow!("app '{id}' disappeared during the update"))
 }
 
 /// Steps 2–9 of the module docs over the whole project: fetch (optional),
@@ -349,63 +326,59 @@ pub(super) fn save(
 /// project's files and services. `operation` (`upgrade`/`rebuild`) names
 /// the backups and the error. The caller records the version and holds the
 /// operation lock.
-pub(super) fn refresh(
+fn refresh(
     config: &Config,
     meta: &AppMeta,
     app_dir: &Path,
-    fetch: Option<Fetch>,
+    fetch: Option<Fetch<'_>>,
     operation: &str,
     report: Option<&dyn InstallReporter>,
 ) -> Result<Refreshed> {
     let docker_cfg = &config.docker;
-    if !compose::available(docker_cfg) {
-        bail!("the docker compose plugin is not installed on this host");
-    }
-    let Runtime::Compose {
-        project: project_name,
-        files,
-        working_dir,
-        ..
-    } = &meta.runtime
-    else {
-        bail!("app '{}' is not a compose app", meta.id);
-    };
+    let request = fetch.as_ref().and_then(|f| f.upgrade);
+    let mode = request.map_or(&UpgradeMode::Full, |r| r.mode);
+    let pull_only = *mode == UpgradeMode::PullOnly;
     let repo = app_dir.join("repository");
-    let old_project = project_of(meta, app_dir)?;
-    if let Some(report) = report {
-        report.line(&format!(
-            "docker compose {}",
-            compose::version(docker_cfg)
-                .as_deref()
-                .unwrap_or("(unknown version)")
-        ));
-    }
-
-    // 2. Where everything stands now.
     let from_commit = head_commit(&repo);
-    let containers = docker::list_project_containers(docker_cfg, project_name)?;
-    let was_running = containers.iter().any(|c| c.state == "running");
-    let images = image_snapshot(docker_cfg, &containers);
+    let old_project = if matches!(meta.runtime, Runtime::Compose { .. }) {
+        if !compose::available(docker_cfg) {
+            bail!("the docker compose plugin is not installed on this host");
+        }
+        if let Some(report) = report {
+            report.line(&format!(
+                "docker compose {}",
+                compose::version(docker_cfg)
+                    .as_deref()
+                    .unwrap_or("(unknown version)")
+            ));
+        }
+        Some(project_of(meta, app_dir)?)
+    } else {
+        None
+    };
+    let was_pending = pending(app_dir).try_exists()?;
     let mut rollback = Rollback {
         repo: repo.clone(),
         from_commit: from_commit.clone(),
         checked_out: false,
         patch: None,
         copied: Vec::new(),
-        images,
+        images: Vec::new(),
         images_touched: false,
         override_path: override_path(app_dir),
         override_before: None,
         orphaned_before: None,
-        recreate_attempted: false,
-        was_running,
+        attempted: Vec::new(),
         old_project,
     };
 
     let result = (|| -> Result<Refreshed> {
         // 3. Fetch: objects only, nothing in the working tree changes yet.
         let mut to_commit = from_commit.clone();
-        let mut fetched = None;
+        let mut version = meta.version.clone();
+        let mut branch = meta.branch.clone();
+        let manager = AppManager::new(config);
+        let mut unchanged = false;
         if let Some(fetch) = &fetch {
             let Some(from) = &from_commit else {
                 bail!(
@@ -414,16 +387,20 @@ pub(super) fn refresh(
                 );
             };
             let (name, commit) = gitref::fetch_ref(&repo, &fetch.remote, &fetch.target, report)?;
-            fetched = Some(name);
-            if &commit == from && fetch.stop_if_unchanged {
-                return Ok(Refreshed {
-                    from_commit: from_commit.clone(),
-                    to_commit: Some(commit),
-                    fetched,
-                    services: Vec::new(),
-                    running: was_running,
-                    unchanged: true,
-                });
+            if let Some(request) = request {
+                branch = tracked_branch(meta, request.target);
+                version = (!matches!(fetch.target, FetchRef::Head)).then(|| name.clone());
+                unchanged = &commit == from && version == meta.version && branch == meta.branch;
+                if unchanged && *mode == UpgradeMode::Full && !was_pending {
+                    return Ok(Refreshed {
+                        from_commit: from_commit.clone(),
+                        to_commit: Some(commit),
+                        fetched: Some(name),
+                        services: Vec::new(),
+                        running: false,
+                        unchanged: true,
+                    });
+                }
             }
             if &commit != from {
                 progress::ensure_not_cancelled(report)?;
@@ -444,6 +421,44 @@ pub(super) fn refresh(
         }
         progress::ensure_not_cancelled(report)?;
 
+        let Runtime::Compose {
+            project: project_name,
+            files,
+            working_dir,
+            ..
+        } = &meta.runtime
+        else {
+            // A direct Git checkout shares Compose's backups and rollback.
+            // Validate it just like a staged upgrade, leaving the runtime live.
+            let Some(request) = request.filter(|_| pull_only) else {
+                bail!("app '{}' is not a compose app", meta.id);
+            };
+            let (dir, _) = locate_manifest(&repo, meta.repo_path.as_deref(), None)?;
+            let (manifest, _, method) = validate_source(config, request.ctx, meta, &dir)?;
+            if version.is_none() && method.is_none() {
+                version = Some(manifest.version);
+            }
+
+            progress::ensure_not_cancelled(report)?;
+            unchanged = !rollback.checked_out && version == meta.version && branch == meta.branch;
+            if !unchanged {
+                mark_pending(app_dir)?;
+                let mut saved = latest(&manager, &meta.id)?;
+                saved.branch = branch;
+                saved.version = version.clone();
+                saved.install_method = method;
+                manager.store().save(&saved)?;
+            }
+            return Ok(Refreshed {
+                from_commit: from_commit.clone(),
+                to_commit,
+                fetched: version,
+                services: Vec::new(),
+                running: false,
+                unchanged,
+            });
+        };
+
         // 6. The project the new commit describes, checked.
         let working = app_dir.join(working_dir);
         let files = current_files(&working, files, report)?;
@@ -462,32 +477,88 @@ pub(super) fn refresh(
         compose::config_validate(docker_cfg, &project)?;
         progress::ensure_not_cancelled(report)?;
 
-        // 7. Images, while the old containers keep running.
-        let (build, pull) = split_build_pull(&resolved, &services);
-        rollback.images_touched = true;
-        compose::pull(docker_cfg, &project, &pull, report)?;
-        compose::build(docker_cfg, &project, &build, true, report)?;
-        progress::ensure_not_cancelled(report)?;
+        let selected = match mode {
+            UpgradeMode::Services(names) => {
+                selected_services(names, &services, &resolved, &meta.id)?
+            }
+            _ => services.clone(),
+        };
+        let mut was_running = false;
+        if !pull_only {
+            // 7. Snapshot only the containers whose images can change.
+            let mut containers = docker::list_project_containers(docker_cfg, project_name)?;
+            if matches!(mode, UpgradeMode::Services(_)) {
+                containers.retain(|c| {
+                    c.compose_service
+                        .as_ref()
+                        .is_some_and(|s| selected.contains(s))
+                });
+            }
+            was_running = containers.iter().any(|c| c.state == "running");
+            rollback.images = image_snapshot(docker_cfg, &containers);
+            let (build, pull) = split_build_pull(&resolved, &selected);
+            rollback.images_touched = true;
+            compose::pull(docker_cfg, &project, &pull, report)?;
+            compose::build(docker_cfg, &project, &build, true, report)?;
+            progress::ensure_not_cancelled(report)?;
 
-        // 8. The one moment the stack goes down — never interrupted.
-        rollback.recreate_attempted = true;
-        compose::up_recreate(
-            docker_cfg,
-            &project,
-            was_running,
-            None,
-            Some(&Uncancellable(report)),
-        )?;
+            // 8. Track each attempt, including the one that fails. An
+            // untouched service must never be recreated by rollback.
+            if matches!(mode, UpgradeMode::Services(_)) {
+                for service in &selected {
+                    let running = containers.iter().any(|c| {
+                        c.compose_service.as_ref() == Some(service) && c.state == "running"
+                    });
+                    rollback.attempted.push((Some(service.clone()), running));
+                    compose::up_recreate(
+                        docker_cfg,
+                        &project,
+                        running,
+                        Some(service),
+                        Some(&Uncancellable(report)),
+                    )?;
+                }
+            } else {
+                rollback.attempted.push((None, was_running));
+                compose::up_recreate(
+                    docker_cfg,
+                    &project,
+                    was_running,
+                    None,
+                    Some(&Uncancellable(report)),
+                )?;
+            }
+        }
 
-        // 9. The project's shape as the new commit has it.
-        record_project(meta, app_dir, &files, &services)?;
+        // 9. Save the complete project and its ref together, even for one service.
+        let mut saved = latest(&manager, &meta.id)?;
+        if request.is_some() {
+            saved.branch = branch;
+            saved.version = version;
+        }
+        if let Runtime::Compose {
+            files: saved_files,
+            services: saved_services,
+            ..
+        } = &mut saved.runtime
+        {
+            *saved_files = files;
+            *saved_services = services.clone();
+        }
+        if *mode != UpgradeMode::Full && !unchanged {
+            mark_pending(app_dir)?;
+        }
+        manager.store().save(&saved)?;
+        if *mode == UpgradeMode::Full {
+            clear_pending(app_dir);
+        }
         Ok(Refreshed {
             from_commit: from_commit.clone(),
             to_commit,
-            fetched,
+            fetched: saved.version,
             services,
             running: was_running,
-            unchanged: false,
+            unchanged: pull_only && unchanged,
         })
     })();
 
@@ -499,6 +570,9 @@ pub(super) fn refresh(
                 report.line("restoring the previous version");
             }
             rollback.run(config, report);
+            if !was_pending && *mode != UpgradeMode::Full {
+                clear_pending(app_dir);
+            }
             Err(err.context(format!(
                 "{operation} of '{}' failed, previous version restored",
                 meta.id
@@ -533,25 +607,24 @@ fn current_files(
     Ok(vec![found])
 }
 
-/// Save the project's files and services into the app's meta (version and
-/// branch are the caller's).
-fn record_project(
-    meta: &AppMeta,
-    app_dir: &Path,
-    files: &[String],
+/// Check the entire request against the new checkout before touching images.
+/// Preserve first occurrence order so shared dependencies are never implicit.
+fn selected_services(
+    names: &[String],
     services: &[String],
-) -> Result<()> {
-    let mut saved = AppMeta::load(app_dir).unwrap_or_else(|_| meta.clone());
-    if let Runtime::Compose {
-        files: saved_files,
-        services: saved_services,
-        ..
-    } = &mut saved.runtime
-    {
-        *saved_files = files.to_vec();
-        *saved_services = services.to_vec();
+    resolved: &compose::ResolvedProject,
+    id: &str,
+) -> Result<Vec<String>> {
+    let mut selected = Vec::new();
+    for name in names {
+        if !services.contains(name) || !resolved.services.contains_key(name) {
+            return Err(exec::not_found(tf2(Msg::AppServiceNotFound, name, id)));
+        }
+        if !selected.contains(name) {
+            selected.push(name.clone());
+        }
     }
-    saved.save(app_dir)
+    Ok(selected)
 }
 
 /// The `ref → id` of every image the project's containers run, before
@@ -709,10 +782,9 @@ struct Rollback {
     override_before: Option<Vec<u8>>,
     /// The orphaned-settings file as it was (`None` inside: did not exist).
     orphaned_before: Option<Option<Vec<u8>>>,
-    recreate_attempted: bool,
-    was_running: bool,
+    attempted: Vec<(Option<String>, bool)>,
     /// The project as it was — files, override and all.
-    old_project: ComposeProject,
+    old_project: Option<ComposeProject>,
 }
 
 impl Rollback {
@@ -770,16 +842,18 @@ impl Rollback {
                 }
             }
         }
-        if self.recreate_attempted
-            && let Err(err) = compose::up_recreate(
-                &config.docker,
-                &self.old_project,
-                self.was_running,
-                None,
-                Some(&Uncancellable(report)),
-            )
-        {
-            note("cannot recreate the previous containers", &err);
+        if let Some(project) = &self.old_project {
+            for (service, running) in self.attempted.iter().rev() {
+                if let Err(err) = compose::up_recreate(
+                    &config.docker,
+                    project,
+                    *running,
+                    service.as_deref(),
+                    Some(&Uncancellable(report)),
+                ) {
+                    note("cannot recreate the previous containers", &err);
+                }
+            }
         }
     }
 }
@@ -861,6 +935,40 @@ mod tests {
         let mut registry = meta(None, None);
         registry.source = Some("official:https://example.com/demo".into());
         assert!(git_source(&registry).is_err());
+    }
+
+    #[test]
+    fn selected_services_must_be_active_and_resolved_and_run_once() {
+        let project: compose::ResolvedProject = serde_yaml::from_str(
+            "services:\n  web:\n    build:\n      context: .\n  db:\n    image: postgres:16\n  inactive:\n    image: demo\n"
+        ).unwrap();
+        let all = [
+            "web".to_string(),
+            "db".to_string(),
+            "unresolved".to_string(),
+        ];
+        let names = ["db".to_string(), "web".to_string(), "db".to_string()];
+        assert_eq!(
+            selected_services(&names, &all, &project, "demo").unwrap(),
+            ["db", "web"]
+        );
+        for name in ["inactive", "unresolved", "unknown"] {
+            let names = ["web".to_string(), name.to_string()];
+            assert!(selected_services(&names, &all, &project, "demo").is_err());
+        }
+    }
+
+    #[test]
+    fn pending_upgrade_survives_checkout_and_repeated_partial_updates() {
+        let app = tempfile::tempdir().unwrap();
+        let dir = app.path();
+        assert!(!pending(dir).exists());
+        mark_pending(dir).unwrap();
+        mark_pending(dir).unwrap();
+        assert!(pending(dir).is_file());
+        assert!(!pending(dir).starts_with(dir.join("repository")));
+        clear_pending(dir);
+        assert!(!pending(dir).exists());
     }
 
     #[test]
@@ -954,9 +1062,8 @@ mod tests {
             override_path: override_path(app.path()),
             override_before: None,
             orphaned_before: None,
-            recreate_attempted: false,
-            was_running: false,
-            old_project: ComposeProject::new("asc-demo", repo.path(), vec![]),
+            attempted: Vec::new(),
+            old_project: Some(ComposeProject::new("asc-demo", repo.path(), vec![])),
         };
         protect_local_changes(&mut rollback, app.path(), &from, &to, "upgrade", None).unwrap();
         let patch = rollback.patch.clone().expect("a patch of the tracked edit");
@@ -1008,9 +1115,8 @@ mod tests {
             override_path: override_path(app.path()),
             override_before: None,
             orphaned_before: None,
-            recreate_attempted: false,
-            was_running: false,
-            old_project: ComposeProject::new("asc-demo", repo.path(), vec![]),
+            attempted: Vec::new(),
+            old_project: Some(ComposeProject::new("asc-demo", repo.path(), vec![])),
         };
         protect_local_changes(&mut rollback, app.path(), &from, &from, "rebuild", None).unwrap();
         assert!(rollback.patch.is_none());
@@ -1037,9 +1143,8 @@ mod tests {
             override_path: path.clone(),
             override_before: None,
             orphaned_before: None,
-            recreate_attempted: false,
-            was_running: false,
-            old_project: ComposeProject::new("asc-demo", app.path(), vec![]),
+            attempted: Vec::new(),
+            old_project: Some(ComposeProject::new("asc-demo", app.path(), vec![])),
         };
         prune_override(
             &mut rollback,

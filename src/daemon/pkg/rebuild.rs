@@ -29,7 +29,9 @@ use tracing::info;
 
 use super::gitref::{head_commit, ls_remote, remote_commit};
 use super::install::{VersionSpec, build_app_image, effective_image_ref, registry_auth_for};
-use super::upgrade::{UpgradeOutcome, UpgradeRef, upgrade_locked};
+use super::upgrade::{
+    UpgradeMode, UpgradeOutcome, UpgradeRef, UpgradeRequest, clear_pending, upgrade_locked,
+};
 use crate::daemon::apps::meta::{AppMeta, Runtime};
 use crate::daemon::apps::{AppManager, RuntimeState, UserContext, oplock};
 use crate::daemon::config::Config;
@@ -148,12 +150,15 @@ fn rebuild_docker(
         }
         let upgraded = upgrade_locked(
             config,
-            ctx,
             manager,
             meta.clone(),
-            VersionSpec::Latest,
-            &UpgradeRef::Spec,
-            report,
+            UpgradeRequest {
+                ctx,
+                requested_version: VersionSpec::Latest,
+                target: &UpgradeRef::Spec,
+                mode: &UpgradeMode::Full,
+                report,
+            },
         );
         match upgraded {
             Ok(UpgradeOutcome::Upgraded { .. }) => source_updated = true,
@@ -205,6 +210,7 @@ fn rebuild_docker(
     if was_running {
         docker::start(&config.docker, container_of(&meta)?)?;
     }
+    clear_pending(app_dir);
     Ok(RebuildOutcome {
         services: vec![id.clone()],
         id,

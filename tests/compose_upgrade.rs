@@ -14,7 +14,9 @@ use asc_daemon::daemon::apps::meta::Runtime;
 use asc_daemon::daemon::apps::{AppManager, AppStore, RuntimeState, UserContext};
 use asc_daemon::daemon::config::Config;
 use asc_daemon::daemon::docker;
-use asc_daemon::daemon::pkg::{self, GitRef, InstallMethod, UpgradeOutcome};
+use asc_daemon::daemon::pkg::{
+    self, GitRef, InstallMethod, UpgradeMode, UpgradeOutcome, UpgradeRef,
+};
 
 fn docker_enabled() -> bool {
     if Command::new("git").arg("--version").output().is_err() {
@@ -304,6 +306,160 @@ fn a_branch_upgrade_pulls_the_new_commit_and_recreates_in_place() {
         let meta = env.store.get(&id).unwrap().unwrap();
         assert_eq!(meta.version.as_deref(), Some("main"));
         assert_eq!(meta.branch.as_deref(), Some("main"));
+    }));
+    cleanup(&env, &id);
+    result.unwrap();
+}
+
+#[test]
+fn pull_only_tracks_the_branch_and_defers_the_full_upgrade() {
+    if !docker_enabled() {
+        return;
+    }
+    let env = env("cupg-pull");
+    let id = install(&env, Some(GitRef::Branch("main")));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.manager.start(&env.ctx, &id, false).unwrap();
+        let repo = env.store.app_dir(&id).unwrap().join("repository");
+        let before = containers(&env, &id);
+        let original = head(&repo);
+        let pull = |target| {
+            pkg::upgrade_scoped(
+                &env.config,
+                &env.ctx,
+                &id,
+                &target,
+                &UpgradeMode::PullOnly,
+                None,
+            )
+            .unwrap()
+        };
+
+        git(&env.repo, &["checkout", "-q", "-b", "same"]);
+        pull(UpgradeRef::Branch("same".into()));
+        assert_eq!(head(&repo), original);
+        assert_eq!(
+            env.store.get(&id).unwrap().unwrap().branch.as_deref(),
+            Some("same")
+        );
+        assert_eq!(containers(&env, &id), before);
+
+        git(&env.repo, &["checkout", "-q", "-b", "dev"]);
+        let next = commit_dockerfile(&env.repo, &dockerfile("v2"), "v2");
+        let outcome = pull(UpgradeRef::Branch("dev".into()));
+        assert!(
+            matches!(outcome, UpgradeOutcome::Upgraded { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(head(&repo), next);
+        let meta = env.store.get(&id).unwrap().unwrap();
+        assert_eq!(meta.branch.as_deref(), Some("dev"));
+        assert_eq!(meta.version.as_deref(), Some("dev"));
+        assert_eq!(containers(&env, &id), before);
+        assert_eq!(version_in(&env, &before["web"].0), "v1");
+
+        // The checkout already matches the branch, but the live stack still runs v1.
+        let outcome = pkg::upgrade(&env.config, &env.ctx, &id, None).unwrap();
+        assert!(
+            matches!(outcome, UpgradeOutcome::Upgraded { .. }),
+            "{outcome:?}"
+        );
+        let after = containers(&env, &id);
+        assert_ne!(after["web"].0, before["web"].0);
+        assert_ne!(after["db"].0, before["db"].0);
+        assert_eq!(version_in(&env, &after["web"].0), "v2");
+        let outcome = pkg::upgrade(&env.config, &env.ctx, &id, None).unwrap();
+        assert!(
+            matches!(outcome, UpgradeOutcome::UpToDate { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(containers(&env, &id), after);
+    }));
+    cleanup(&env, &id);
+    result.unwrap();
+}
+
+#[test]
+fn scoped_upgrades_keep_dependencies_untouched_and_preserve_per_service_state() {
+    if !docker_enabled() {
+        return;
+    }
+    let env = env("cupg-scoped");
+    let compose = COMPOSE.replace("  web:\n", "  web:\n    depends_on: [db]\n");
+    let worker = "  worker:\n    image: alpine:3.20\n    command: [\"sleep\", \"3600\"]\n";
+    fs::write(
+        env.repo.join("docker-compose.yml"),
+        format!("{compose}{worker}"),
+    )
+    .unwrap();
+    git(
+        &env.repo,
+        &["commit", "-q", "-am", "add worker and dependency"],
+    );
+    let id = install(&env, Some(GitRef::Branch("main")));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.manager.start(&env.ctx, &id, false).unwrap();
+        let repo = env.store.app_dir(&id).unwrap().join("repository");
+        let original = head(&repo);
+        docker::stop(&env.config.docker, &containers(&env, &id)["db"].0).unwrap();
+        let before = containers(&env, &id);
+        assert_eq!(before["web"].1, "running");
+        assert_ne!(before["db"].1, "running");
+
+        git(&env.repo, &["checkout", "-q", "-b", "dev"]);
+        let next = commit_dockerfile(&env.repo, &dockerfile("v2"), "v2");
+        let target = UpgradeRef::Branch("dev".into());
+        let upgrade = |target: &UpgradeRef, services: &[&str]| {
+            let mode = UpgradeMode::Services(services.iter().map(|s| s.to_string()).collect());
+            pkg::upgrade_scoped(&env.config, &env.ctx, &id, target, &mode, None)
+        };
+
+        // Validate the entire selection against the target before touching any container.
+        let err = upgrade(&target, &["web", "missing"]).unwrap_err();
+        assert!(format!("{err:#}").contains("missing"), "{err:#}");
+        assert_eq!(head(&repo), original);
+        assert_eq!(
+            env.store.get(&id).unwrap().unwrap().branch.as_deref(),
+            Some("main")
+        );
+        assert_eq!(containers(&env, &id), before);
+
+        upgrade(&target, &["web"]).unwrap();
+        assert_eq!(head(&repo), next);
+        assert_eq!(
+            env.store.get(&id).unwrap().unwrap().branch.as_deref(),
+            Some("dev")
+        );
+        let after = containers(&env, &id);
+        assert_ne!(after["web"].0, before["web"].0);
+        assert_eq!(version_in(&env, &after["web"].0), "v2");
+        assert_eq!(after["db"], before["db"], "the dependency stays stopped");
+        assert_eq!(after["worker"], before["worker"]);
+
+        let latest = commit_dockerfile(&env.repo, &dockerfile("v3"), "v3");
+        pkg::upgrade_scoped(
+            &env.config,
+            &env.ctx,
+            &id,
+            &UpgradeRef::Spec,
+            &UpgradeMode::PullOnly,
+            None,
+        )
+        .unwrap();
+        assert_eq!(head(&repo), latest);
+        assert_eq!(containers(&env, &id), after);
+        let outcome = upgrade(&UpgradeRef::Spec, &["web", "db"]).unwrap();
+        assert!(
+            matches!(outcome, UpgradeOutcome::Upgraded { .. }),
+            "{outcome:?}"
+        );
+        let selected = containers(&env, &id);
+        assert_ne!(selected["web"].0, after["web"].0);
+        assert_eq!(selected["web"].1, "running");
+        assert_eq!(version_in(&env, &selected["web"].0), "v3");
+        assert_ne!(selected["db"].0, after["db"].0);
+        assert_ne!(selected["db"].1, "running");
+        assert_eq!(selected["worker"], before["worker"]);
     }));
     cleanup(&env, &id);
     result.unwrap();

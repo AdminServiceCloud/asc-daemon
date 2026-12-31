@@ -166,6 +166,13 @@ fn version_in(env: &Env, container: &str) -> String {
     out.trim().to_string()
 }
 
+fn assert_stack_services(services: &[String]) {
+    // Compose can list services in either order.
+    let mut names = services.to_vec();
+    names.sort_unstable();
+    assert_eq!(names, ["db", "web"]);
+}
+
 fn cleanup(env: &Env, id: &str) {
     let _ = env.manager.remove(&env.ctx, id);
     let _ = docker::remove_image(&env.config.docker, &format!("asc-{id}-web"));
@@ -281,7 +288,7 @@ fn a_branch_upgrade_pulls_the_new_commit_and_recreates_in_place() {
         let Runtime::Compose { services, .. } = &meta.runtime else {
             panic!("expected compose");
         };
-        assert_eq!(services, &["db".to_string(), "web".to_string()]);
+        assert_stack_services(services);
 
         // Nothing new upstream: up to date, nothing recreated.
         let outcome = pkg::upgrade(&env.config, &env.ctx, &id, None).unwrap();
@@ -486,7 +493,7 @@ fn a_rebuild_of_a_tag_pinned_app_keeps_its_commit_and_recreates() {
         assert_eq!(outcome.to_commit.as_deref(), Some(pinned.as_str()));
         assert!(!outcome.source_updated);
         assert!(outcome.running);
-        assert_eq!(outcome.services, ["db".to_string(), "web".to_string()]);
+        assert_stack_services(&outcome.services);
         assert_eq!(head(&repo_dir), pinned);
 
         let after = containers(&env, &id);

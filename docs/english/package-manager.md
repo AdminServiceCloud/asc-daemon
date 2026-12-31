@@ -398,6 +398,10 @@ Every other runtime is upgraded by cloning the new version beside the installed 
 | no version, the app is pinned to a tag | the newest tag | unchanged |
 | no version, no branch, no tags | the default branch HEAD | — |
 
+**Compose upgrade modes**: `--service <service>` can be repeated to update Git once and rebuild only the selected services. `--pull-only` updates the checkout without rebuilding or restarting containers. `--branch <branch>` switches and records the tracked branch and works with either mode. `--service` and `--pull-only` cannot be combined, and `--branch` cannot be used with `@version`. Without these flags the full-project upgrade remains unchanged.
+
+Shared source files can become visible immediately through bind mounts. Selecting services applies them even when the commit SHA is unchanged. After a deferred deployment, a normal full upgrade applies the update even if the SHA is unchanged. `--pull-only` also supports direct Git installs using Dockerfile or native manifests; installs without a direct Git source are rejected.
+
 **The steps** (`pkg::compose_update`), in an order that keeps a failure harmless:
 
 1. The app's operation lock is taken.
